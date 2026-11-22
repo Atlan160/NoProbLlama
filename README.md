@@ -127,7 +127,7 @@ The test texts of the measurements stay the same in every language, so that resu
 
 - **Windows.** Tested with Windows 11. The program uses Windows functions and therefore does not run on other systems.
 - **Python 3 with Tkinter.** Tested with Python 3.13.
-- **llama.cpp** as a [Windows release](https://github.com/ggml-org/llama.cpp/releases): with the CUDA runtime for NVIDIA cards, for AMD cards as a Vulkan build, for example. Tested with builds 12054 and 12323 (CUDA). Options can change in newer builds.
+- **llama.cpp** as a [Windows release](https://github.com/ggml-org/llama.cpp/releases): with the CUDA runtime for NVIDIA cards, for AMD cards as a Vulkan build, for example. Tested with builds 12054 and 12323 (CUDA). Options can change in newer builds. With **Update…** next to the llama.cpp folder, the program downloads the newest CUDA build from GitHub, checks its checksum and puts it next to the previous one, which stays.
 - **Models** in GGUF format.
 - **whisper.cpp** (optional) for dictation: the [Windows release](https://github.com/ggml-org/whisper.cpp/releases), the CUDA variant for NVIDIA cards, plus a model such as `ggml-large-v3-turbo-q8_0.bin`. The program expects `whisper-cli.exe` under `%LOCALAPPDATA%\Programs\whisper.cpp` and the model in the model folder under `whisper\`. Tested with build b5454.
 - **matplotlib** (optional) for the charts. Without the package, all measurements still run, and the values just appear in the table.
@@ -172,6 +172,7 @@ These files are listed in `.gitignore` and do not end up in the repository.
 | `llama_plot.py` | Charts of the measurements |
 | `llama_lang.py` | Language selection and translation |
 | `llama_dictate.py` | Recording and transcription for dictation |
+| `llama_update.py` | llama.cpp update from GitHub |
 | `lang/en.json` | English texts |
 
 ## License

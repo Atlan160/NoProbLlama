@@ -125,7 +125,7 @@ Die Testtexte der Messungen bleiben in jeder Sprache gleich, damit die Ergebniss
 
 - **Windows.** Getestet mit Windows 11. Das Programm nutzt Windows-Funktionen und läuft deshalb nicht auf anderen Systemen.
 - **Python 3 mit Tkinter.** Getestet mit Python 3.13.
-- **llama.cpp** als [Windows-Release](https://github.com/ggml-org/llama.cpp/releases): bei NVIDIA-Karten mit CUDA-Laufzeit, bei AMD-Karten zum Beispiel als Vulkan-Build. Getestet mit den Builds 12054 und 12323 (CUDA). In neueren Builds können sich Optionen ändern.
+- **llama.cpp** als [Windows-Release](https://github.com/ggml-org/llama.cpp/releases): bei NVIDIA-Karten mit CUDA-Laufzeit, bei AMD-Karten zum Beispiel als Vulkan-Build. Getestet mit den Builds 12054 und 12323 (CUDA). In neueren Builds können sich Optionen ändern. Mit **Aktualisieren…** neben dem llama.cpp-Ordner lädt das Programm die neueste CUDA-Version von GitHub, prüft die Prüfsumme und legt sie neben die bisherige, die erhalten bleibt.
 - **Modelle** im GGUF-Format.
 - **whisper.cpp** (optional) zum Diktieren: der [Windows-Release](https://github.com/ggml-org/whisper.cpp/releases), bei NVIDIA-Karten die CUDA-Variante, dazu ein Modell wie `ggml-large-v3-turbo-q8_0.bin`. Erwartet wird `whisper-cli.exe` unter `%LOCALAPPDATA%\Programs\whisper.cpp` und das Modell im Modell-Ordner unter `whisper\`. Getestet mit Build b5454.
 - **matplotlib** (optional) für die Diagramme. Ohne das Paket laufen alle Messungen trotzdem, die Werte stehen dann nur in der Tabelle.
@@ -170,6 +170,7 @@ Diese Dateien stehen in der `.gitignore` und landen nicht im Repository.
 | `llama_plot.py` | Diagramme der Messungen |
 | `llama_lang.py` | Sprachauswahl und Übersetzung |
 | `llama_dictate.py` | Aufnahme und Erkennung fürs Diktieren |
+| `llama_update.py` | llama.cpp-Update von GitHub |
 | `lang/en.json` | Englische Texte |
 
 ## Lizenz

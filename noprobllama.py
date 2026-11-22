@@ -27,6 +27,7 @@ from tkinter import filedialog, messagebox, ttk
 import llama_lang
 import llama_history
 import llama_plot
+import llama_update
 from llama_lang import tr
 from llama_chat import ChatWindow, http_post_json
 from llama_optimize import OptimizeWindow, repeat_lines
@@ -1096,6 +1097,7 @@ class App(tk.Tk):
         self.minsize(1060, 720)
         self.config_path = config_path
         self.closed = False
+        self.updating = False
         self.config_data = self._load_config()
         self.events = queue.Queue()
         self.proc = None
@@ -1178,19 +1180,22 @@ class App(tk.Tk):
 
         ttk.Label(top, text=tr("llama.cpp-Ordner")).grid(row=0, column=0, sticky="w", padx=(0, 6))
         ttk.Entry(top, textvariable=self.llama_dir).grid(row=0, column=1, sticky="ew", pady=2)
-        ttk.Button(top, text=tr("Ordner…"), command=lambda: self._pick_dir(self.llama_dir, self._detect_devices)).grid(
-            row=0, column=2, padx=(6, 0))
+        llama_buttons = ttk.Frame(top)  # Beide Knöpfe in einer Zelle, damit die Spalte rechts für alle Zeilen gleich breit bleibt.
+        llama_buttons.grid(row=0, column=2, padx=(6, 0), sticky="e")
+        ttk.Button(llama_buttons, text=tr("Ordner…"), command=lambda: self._pick_dir(self.llama_dir, self._detect_devices)).pack(side="left")
+        self.update_button = ttk.Button(llama_buttons, text=tr("Aktualisieren…"), command=self.update_llama)
+        self.update_button.pack(side="left", padx=(4, 0))
 
         ttk.Label(top, text=tr("Modell-Ordner")).grid(row=1, column=0, sticky="w", padx=(0, 6))
         ttk.Entry(top, textvariable=self.models_dir).grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Button(top, text=tr("Ordner…"), command=lambda: self._pick_dir(self.models_dir, self.refresh_models)).grid(
-            row=1, column=2, padx=(6, 0))
+            row=1, column=2, padx=(6, 0), sticky="ew")
 
         ttk.Label(top, text=tr("Modell")).grid(row=2, column=0, sticky="w", padx=(0, 6))
         self.model_box = ttk.Combobox(top, textvariable=self.model_var, state="readonly")
         self.model_box.grid(row=2, column=1, sticky="ew", pady=2)
         self.model_box.bind("<<ComboboxSelected>>", lambda _: self._on_model_change())
-        ttk.Button(top, text=tr("Neu einlesen"), command=self.refresh_models).grid(row=2, column=2, padx=(6, 0))
+        ttk.Button(top, text=tr("Neu einlesen"), command=self.refresh_models).grid(row=2, column=2, padx=(6, 0), sticky="ew")
 
         ttk.Label(top, textvariable=self.info_var, style="Hint.TLabel").grid(
             row=3, column=1, columnspan=2, sticky="w")
@@ -1872,6 +1877,83 @@ class App(tk.Tk):
             self.gpu_button.pack(side="right", padx=4, pady=2)
         else:
             self.gpu_button.pack_forget()
+
+    # ---------- llama.cpp aktualisieren ----------
+
+    def update_llama(self):
+        """Sucht die neueste offizielle Version, fragt nach und installiert sie neben die bisherige."""
+        if self.updating:
+            return
+        self.updating = True
+        self.update_button.state(["disabled"])
+        current = self.llama_dir.get().strip()
+        self._log_app(tr("Suche nach einer neuen llama.cpp-Version …"))
+
+        def work():
+            try:
+                release = llama_update.latest_release(llama_update.cuda_major(current))
+            except Exception as err:  # Netzwerk, GitHub-Limit oder unerwartete Antwort: Hinweis statt Absturz.
+                self.events.put(lambda message=str(err): self._update_done(tr("GitHub war nicht erreichbar: {err}", err=message)))
+                return
+            self.events.put(lambda: self._offer_update(release, current))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _offer_update(self, release, current):
+        if not release:
+            self._update_done(tr("Auf GitHub wurde keine Windows-Version mit CUDA gefunden."))
+            return
+        if self.build_number.isdigit() and int(release["build"]) <= int(self.build_number):
+            self._update_done(None)
+            messagebox.showinfo(tr("llama.cpp aktualisieren"), tr("Du hast schon die neueste Version (b{build}).", build=self.build_number))
+            return
+        root = llama_update.install_root(current)
+        size = llama_update.download_size(release, current) / 1024 ** 2
+        installed = tr("Installiert ist b{build}.", build=self.build_number) if self.build_number else tr("Die installierte Version ist unbekannt.")
+        question = tr("Neue llama.cpp-Version b{build} vom {date} (CUDA {cuda}). {installed}\n\nHerunterladen von GitHub (ggml-org), etwa {mib} MiB, nach\n{folder}\n\n"
+                      "Die bisherige Version bleibt erhalten, du kannst über „Ordner…“ zurückwechseln.",
+                      build=release["build"], date=release["date"], cuda=release["cuda"], installed=installed, mib=format_mib(size),
+                      folder=root / f"llama.cpp-b{release['build']}")
+        if not messagebox.askyesno(tr("llama.cpp aktualisieren"), question):
+            self._update_done(None)
+            return
+        shown = [-1]
+
+        def progress(done, total):
+            percent = int(done * 100 / total) if total else 0
+            if percent != shown[0]:
+                shown[0] = percent
+                self.events.put(lambda: self.gpu_var.set(tr("llama.cpp b{build} wird heruntergeladen: {done} von {total} MiB",
+                                                            build=release["build"], done=format_mib(done / 1024 ** 2), total=format_mib(total / 1024 ** 2))))
+
+        def work():
+            try:
+                folder = llama_update.install(release, current, progress, cancel=lambda: self.closed, root=root)
+            except llama_update.Cancelled:
+                return
+            except Exception as err:
+                self.events.put(lambda message=str(err): self._update_done(tr("Das Update ist fehlgeschlagen: {err}", err=message)))
+                self.events.put(self._detect_devices)
+                return
+            self.events.put(lambda: self._update_installed(release, folder, current))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_installed(self, release, folder, previous):
+        self.llama_dir.set(str(folder))
+        self._save_config()
+        self._detect_devices()
+        note = tr(" Gilt ab dem nächsten Start des Servers.") if self.proc else ""
+        self._update_done(None)
+        self._log_app(tr("llama.cpp b{build} ist installiert und eingestellt: {folder}. Die bisherige Version liegt weiter unter {previous}.",
+                         build=release["build"], folder=folder, previous=previous or "?") + note)
+
+    def _update_done(self, error):
+        self.updating = False
+        self.update_button.state(["!disabled"])
+        if error:
+            self._log_app(error)
+            messagebox.showerror(tr("llama.cpp aktualisieren"), error)
 
     def _open_release_page(self):
         tag = f"tag/b{self.build_number}" if self.build_number else "latest"
