@@ -2022,18 +2022,19 @@ class App(tk.Tk):
         self._log_app(tr("Suche nach einer neuen llama.cpp-Version …"))
 
         def work():
+            variant = llama_update.choose_variant(current)  # Installierte Variante, sonst passend zur Grafikkarte.
             try:
-                release = llama_update.latest_release(llama_update.cuda_major(current))
+                release = llama_update.latest_release(llama_update.cuda_major(current), variant=variant)
             except Exception as err:  # Netzwerk, GitHub-Limit oder unerwartete Antwort: Hinweis statt Absturz.
                 self.events.put(lambda message=str(err): self._update_done(tr("GitHub war nicht erreichbar: {err}", err=message)))
                 return
-            self.events.put(lambda: self._offer_update(release, current))
+            self.events.put(lambda: self._offer_update(release, current, variant))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _offer_update(self, release, current):
+    def _offer_update(self, release, current, variant="cuda"):
         if not release:
-            self._update_done(tr("Auf GitHub wurde keine Windows-Version mit CUDA gefunden."))
+            self._update_done(tr("Auf GitHub wurde keine Windows-Version mit {variant} gefunden.", variant=llama_update.LABELS.get(variant, variant)))
             return
         if self.build_number.isdigit() and int(release["build"]) <= int(self.build_number):
             self._update_done(None)
@@ -2042,10 +2043,16 @@ class App(tk.Tk):
         root = llama_update.install_root(current)
         size = llama_update.download_size(release, current) / 1024 ** 2
         installed = tr("Installiert ist b{build}.", build=self.build_number) if self.build_number else tr("Die installierte Version ist unbekannt.")
-        question = tr("Neue llama.cpp-Version b{build} vom {date} (CUDA {cuda}). {installed}\n\nHerunterladen von GitHub (ggml-org), etwa {mib} MiB, nach\n{folder}\n\n"
+        why = "" if llama_update.installed_variant(current) else {
+            "cuda": tr("\nGewählt wegen der NVIDIA-Grafikkarte."),
+            "vulkan": tr("\nGewählt, weil keine NVIDIA-Karte gefunden wurde: Vulkan läuft auf AMD- und Intel-Grafik. "
+                         "Für neuere Radeon-Karten gibt es auch eine ROCm-Version auf GitHub, die beim Einlesen oft schneller ist."),
+            "cpu": tr("\nKeine passende Grafikkarte gefunden, deshalb die Version nur für den Prozessor."),
+        }.get(release["variant"], "")
+        question = tr("Neue llama.cpp-Version b{build} vom {date} ({variant}). {installed}{why}\n\nHerunterladen von GitHub (ggml-org), etwa {mib} MiB, nach\n{folder}\n\n"
                       "Die bisherige Version bleibt erhalten, du kannst über „Ordner…“ zurückwechseln.",
-                      build=release["build"], date=release["date"], cuda=release["cuda"], installed=installed, mib=format_mib(size),
-                      folder=root / f"llama.cpp-b{release['build']}")
+                      build=release["build"], date=release["date"], variant=llama_update.label(release), installed=installed, why=why,
+                      mib=format_mib(size), folder=root / llama_update.folder_name(release))
         if not messagebox.askyesno(tr("llama.cpp aktualisieren"), question):
             self._update_done(None)
             return

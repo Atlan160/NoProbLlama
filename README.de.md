@@ -125,7 +125,7 @@ Die Testtexte der Messungen bleiben in jeder Sprache gleich, damit die Ergebniss
 
 - **Windows.** Getestet mit Windows 11. Das Programm nutzt Windows-Funktionen und läuft deshalb nicht auf anderen Systemen.
 - **Python 3 mit Tkinter.** Getestet mit Python 3.13.
-- **llama.cpp** als [Windows-Release](https://github.com/ggml-org/llama.cpp/releases): bei NVIDIA-Karten mit CUDA-Laufzeit, bei AMD-Karten zum Beispiel als Vulkan-Build. Getestet mit den Builds 12054 und 12323 (CUDA). In neueren Builds können sich Optionen ändern. Mit **Aktualisieren…** neben dem llama.cpp-Ordner lädt das Programm die neueste CUDA-Version von GitHub, prüft die Prüfsumme und legt sie neben die bisherige, die erhalten bleibt.
+- **llama.cpp** als [Windows-Release](https://github.com/ggml-org/llama.cpp/releases): bei NVIDIA-Karten mit CUDA-Laufzeit, bei AMD-Karten zum Beispiel als Vulkan-Build. Getestet mit den Builds 12054 und 12323 (CUDA). In neueren Builds können sich Optionen ändern. Mit **Aktualisieren…** neben dem llama.cpp-Ordner lädt das Programm die neueste Version von GitHub, prüft die Prüfsumme und legt sie neben die bisherige, die erhalten bleibt. Die Variante richtet sich nach der Grafikkarte: CUDA für NVIDIA, Vulkan für AMD und Intel, sonst die Version für den Prozessor. Ist schon eine Variante eingestellt, etwa ROCm für eine neuere Radeon-Karte, bleibt es bei ihr.
 - **Modelle** im GGUF-Format.
 - **[Strata](https://github.com/Niko1221/Strata)** (optional): **Strata starten** führt das Startskript aus, das Strata anlegt (`run-<modell>.bat`, beim ersten Klick auswählen, mit **…** daneben ändern). Die Einstellungen bleiben in Stratas eigener Konfiguration, die Ausgabe erscheint im Log, und **Web-UI öffnen** führt zu Stratas Seite. Optimieren und Kontext-Test sind gesperrt, solange Strata läuft, weil es VRAM belegt.
 - **whisper.cpp** (optional) zum Diktieren: der [Windows-Release](https://github.com/ggml-org/whisper.cpp/releases), bei NVIDIA-Karten die CUDA-Variante, dazu ein Modell wie `ggml-large-v3-turbo-q8_0.bin`. Erwartet wird `whisper-cli.exe` unter `%LOCALAPPDATA%\Programs\whisper.cpp` und das Modell im Modell-Ordner unter `whisper\`. Getestet mit Build b5454.
@@ -172,7 +172,7 @@ Diese Dateien stehen in der `.gitignore` und landen nicht im Repository.
 | `llama_lang.py` | Sprachauswahl und Übersetzung |
 | `llama_dictate.py` | Aufnahme und Erkennung fürs Diktieren |
 | `llama_loop.py` | Loop-Modelle: Reihenfolge des Auslagerns und `-ot`-Ausdruck |
-| `llama_update.py` | llama.cpp-Update von GitHub |
+| `llama_update.py` | llama.cpp-Update von GitHub, passend zur Grafikkarte |
 | `llama_strata.py` | Strata starten und beenden |
 | `lang/en.json` | Englische Texte |
 

@@ -983,12 +983,12 @@
   "Aktualisieren…": "Update…",
   "Suche nach einer neuen llama.cpp-Version …": "Looking for a new llama.cpp version …",
   "GitHub war nicht erreichbar: {err}": "Could not reach GitHub: {err}",
-  "Auf GitHub wurde keine Windows-Version mit CUDA gefunden.": "No Windows build with CUDA was found on GitHub.",
+  "Auf GitHub wurde keine Windows-Version mit {variant} gefunden.": "No Windows build with {variant} was found on GitHub.",
   "llama.cpp aktualisieren": "Update llama.cpp",
   "Du hast schon die neueste Version (b{build}).": "You already have the newest version (b{build}).",
   "Installiert ist b{build}.": "Installed is b{build}.",
   "Die installierte Version ist unbekannt.": "The installed version is unknown.",
-  "Neue llama.cpp-Version b{build} vom {date} (CUDA {cuda}). {installed}\n\nHerunterladen von GitHub (ggml-org), etwa {mib} MiB, nach\n{folder}\n\nDie bisherige Version bleibt erhalten, du kannst über „Ordner…“ zurückwechseln.": "New llama.cpp version b{build} from {date} (CUDA {cuda}). {installed}\n\nDownload from GitHub (ggml-org), about {mib} MiB, to\n{folder}\n\nThe previous version stays, you can switch back with “Folder…”.",
+  "Neue llama.cpp-Version b{build} vom {date} ({variant}). {installed}{why}\n\nHerunterladen von GitHub (ggml-org), etwa {mib} MiB, nach\n{folder}\n\nDie bisherige Version bleibt erhalten, du kannst über „Ordner…“ zurückwechseln.": "New llama.cpp version b{build} from {date} ({variant}). {installed}{why}\n\nDownload from GitHub (ggml-org), about {mib} MiB, to\n{folder}\n\nThe previous version stays, you can switch back with “Folder…”.",
   "llama.cpp b{build} wird heruntergeladen: {done} von {total} MiB": "Downloading llama.cpp b{build}: {done} of {total} MiB",
   "Das Update ist fehlgeschlagen: {err}": "The update failed: {err}",
   " Gilt ab dem nächsten Start des Servers.": " Applies from the next server start.",
@@ -1011,6 +1011,9 @@
   "Strata läuft und belegt VRAM, die Messungen wären verfälscht. Beende Strata vorher.": "Strata is running and uses VRAM, the measurements would be off. Stop Strata first.",
   "Strata läuft noch und wird beim Schließen beendet.": "Strata is still running and will be stopped on close.",
   "Laden · Prompt · Antwort s": "Load · prompt · answer s",
-  "Prompt wird {seconds} s lang eingelesen": "Reading the prompt for {seconds} s"
+  "Prompt wird {seconds} s lang eingelesen": "Reading the prompt for {seconds} s",
+  "\nGewählt wegen der NVIDIA-Grafikkarte.": "\nChosen because of the NVIDIA graphics card.",
+  "\nGewählt, weil keine NVIDIA-Karte gefunden wurde: Vulkan läuft auf AMD- und Intel-Grafik. Für neuere Radeon-Karten gibt es auch eine ROCm-Version auf GitHub, die beim Einlesen oft schneller ist.": "\nChosen because no NVIDIA card was found: Vulkan runs on AMD and Intel graphics. For newer Radeon cards there is also a ROCm build on GitHub, which is often faster at reading prompts.",
+  "\nKeine passende Grafikkarte gefunden, deshalb die Version nur für den Prozessor.": "\nNo suitable graphics card found, so this is the processor-only build."
  }
 }
