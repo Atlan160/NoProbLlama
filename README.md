@@ -129,6 +129,7 @@ The test texts of the measurements stay the same in every language, so that resu
 - **Python 3 with Tkinter.** Tested with Python 3.13.
 - **llama.cpp** as a [Windows release](https://github.com/ggml-org/llama.cpp/releases): with the CUDA runtime for NVIDIA cards, for AMD cards as a Vulkan build, for example. Tested with builds 12054 and 12323 (CUDA). Options can change in newer builds. With **Update…** next to the llama.cpp folder, the program downloads the newest CUDA build from GitHub, checks its checksum and puts it next to the previous one, which stays.
 - **Models** in GGUF format.
+- **[Strata](https://github.com/Niko1221/Strata)** (optional): **Start Strata** runs the start script Strata creates (`run-<model>.bat`, chosen on the first click, changed with **…** next to it). The settings stay in Strata's own config, the output shows in the log, and **Open web UI** leads to Strata's page. Optimizing and the context test are locked while Strata runs, because it uses VRAM.
 - **whisper.cpp** (optional) for dictation: the [Windows release](https://github.com/ggml-org/whisper.cpp/releases), the CUDA variant for NVIDIA cards, plus a model such as `ggml-large-v3-turbo-q8_0.bin`. The program expects `whisper-cli.exe` under `%LOCALAPPDATA%\Programs\whisper.cpp` and the model in the model folder under `whisper\`. Tested with build b5454.
 - **matplotlib** (optional) for the charts. Without the package, all measurements still run, and the values just appear in the table.
 
@@ -174,6 +175,7 @@ These files are listed in `.gitignore` and do not end up in the repository.
 | `llama_dictate.py` | Recording and transcription for dictation |
 | `llama_loop.py` | Loop models: offload order and `-ot` expression |
 | `llama_update.py` | llama.cpp update from GitHub |
+| `llama_strata.py` | Start and stop Strata |
 | `lang/en.json` | English texts |
 
 ## License

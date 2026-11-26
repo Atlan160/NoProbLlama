@@ -996,6 +996,19 @@
   "Vorschlag übernehmen: -ngl all und -ot für {n_cpu_moe} äußere Schichten": "Apply suggestion: -ngl all and -ot for {n_cpu_moe} outer layers",
   "\nLoop-Modell: Die Schichten {start} bis {last} laufen pro Token {passes}-mal. Ihre Experten bleiben möglichst im VRAM, in den RAM kommen zuerst die äußeren. -ncmoe zählt stur ab Schicht 0, deshalb geht das über -ot. Vorschlag: -ngl all und -ot für {n_cpu_moe} Schichten. Das ist eine Schätzung, prüfe sie im Speedtest.": "\nLoop model: layers {start} to {last} run {passes} times per token. Their experts stay in VRAM where possible, the outer ones go to RAM first. -ncmoe simply counts from layer 0, so this uses -ot. Suggestion: -ngl all and -ot for {n_cpu_moe} layers. This is an estimate, check it in the speed test.",
   "Diese Datei hat Unsloths eigenes Loop-Format, das offizielle llama.cpp lädt sie nicht. Nimm die Datei aus dem Ordner Mainline_Support derselben Seite.": "This file uses Unsloth's own loop format, which official llama.cpp does not load. Use the file from the Mainline_Support folder of the same page.",
-  "Loop-Modell: -ncmoe lagert ab Schicht 0 aus und trifft so auch die geloopten Schichten {start} bis {last}. Schneller ist -ot mit den äußeren Schichten, der Vorschlag im ?-Fenster von -ncmoe trägt es ein.": "Loop model: -ncmoe offloads from layer 0 on and so also hits the looped layers {start} to {last}. -ot with the outer layers is faster, the suggestion in the ? window of -ncmoe fills it in."
+  "Loop-Modell: -ncmoe lagert ab Schicht 0 aus und trifft so auch die geloopten Schichten {start} bis {last}. Schneller ist -ot mit den äußeren Schichten, der Vorschlag im ?-Fenster von -ncmoe trägt es ein.": "Loop model: -ncmoe offloads from layer 0 on and so also hits the looped layers {start} to {last}. -ot with the outer layers is faster, the suggestion in the ? window of -ncmoe fills it in.",
+  "Strata starten": "Start Strata",
+  "Strata beenden": "Stop Strata",
+  "Strata-Startskript wählen": "Choose the Strata start script",
+  "Startskript": "Start script",
+  "Alle Dateien": "All files",
+  "Strata wird beendet…": "Stopping Strata…",
+  "llama-server läuft noch. Beide teilen sich den VRAM, Strata lädt dann eventuell langsamer oder gar nicht.": "llama-server is still running. Both share the VRAM, so Strata may load slower or not at all.",
+  "Strata läuft noch. Beide teilen sich den VRAM, llama-server lädt dann eventuell langsamer oder gar nicht.": "Strata is still running. Both share the VRAM, so llama-server may load slower or not at all.",
+  "Strata startet: {script}": "Starting Strata: {script}",
+  "Strata bereit   ·   {url}": "Strata ready   ·   {url}",
+  "Strata beendet (Exit-Code {code}).": "Strata stopped (exit code {code}).",
+  "Strata läuft und belegt VRAM, die Messungen wären verfälscht. Beende Strata vorher.": "Strata is running and uses VRAM, the measurements would be off. Stop Strata first.",
+  "Strata läuft noch und wird beim Schließen beendet.": "Strata is still running and will be stopped on close."
  }
 }

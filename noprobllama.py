@@ -28,6 +28,7 @@ import llama_lang
 import llama_history
 import llama_loop
 import llama_plot
+import llama_strata
 import llama_update
 from llama_lang import tr
 from llama_chat import ChatWindow, http_post_json
@@ -1150,6 +1151,9 @@ class App(tk.Tk):
         self.config_data = self._load_config()
         self.events = queue.Queue()
         self.proc = None
+        self.strata_proc = None
+        self.strata_ready = False
+        self.strata_url = ""
         self.server_ready = False
         self.server_ctx = None
         self.server_url = ""
@@ -1185,6 +1189,7 @@ class App(tk.Tk):
         settings = self.config_data.get("paths", {})
         self.llama_dir = tk.StringVar(value=settings.get("llama_dir", DEFAULT_LLAMA_DIR))
         self.models_dir = tk.StringVar(value=settings.get("models_dir", DEFAULT_MODELS_DIR))
+        self.strata_script = tk.StringVar(value=settings.get("strata_script", ""))
         self.model_var = tk.StringVar()
         self.profile_var = tk.StringVar()
         self.status_var = tk.StringVar(value=tr("Gestoppt"))
@@ -1287,6 +1292,9 @@ class App(tk.Tk):
         self.optimize_button = ttk.Button(controls, text=tr("Modell optimieren"), style="Big.TButton", command=self.open_optimizer)
         self.optimize_button.pack(side="left", padx=(6, 0))
         ttk.Button(controls, text=tr("VRAM prüfen"), style="Big.TButton", command=self.show_vram_check).pack(side="left", padx=(6, 0))
+        self.strata_button = ttk.Button(controls, text=tr("Strata starten"), style="Big.TButton", command=self.toggle_strata)
+        self.strata_button.pack(side="left", padx=(16, 0))
+        ttk.Button(controls, text="…", width=3, command=self.pick_strata_script).pack(side="left", padx=(2, 0), fill="y")
         self.status_dot = tk.Label(controls, text="●", fg="#888888", font=("Segoe UI", 13))
         self.status_dot.pack(side="left", padx=(18, 4))
         ttk.Label(controls, textvariable=self.status_var).pack(side="left")
@@ -1701,6 +1709,8 @@ class App(tk.Tk):
     def _save_config(self):
         self.config_data["version"] = 3
         self.config_data["paths"] = {"llama_dir": self.llama_dir.get(), "models_dir": self.models_dir.get()}
+        if self.strata_script.get():
+            self.config_data["paths"]["strata_script"] = self.strata_script.get()
         current = self.values()
         current["_model"] = str(self.selected_model() or "")
         self.config_data["current"] = current
@@ -2039,6 +2049,9 @@ class App(tk.Tk):
         if errors:
             messagebox.showerror(tr("Start nicht möglich"), "\n".join(errors))
             return
+        if self.strata_proc and not messagebox.askokcancel(
+                tr("Start"), tr("Strata läuft noch. Beide teilen sich den VRAM, llama-server lädt dann eventuell langsamer oder gar nicht.")):
+            return
 
         if not self.model_info:  # Die Automatik braucht die Metadaten, auch wenn das Lesen noch läuft.
             try:
@@ -2143,7 +2156,8 @@ class App(tk.Tk):
         self.server_ready = False
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
-        self.web_button.configure(state="disabled")
+        if not self.strata_ready:
+            self.web_button.configure(state="disabled")
         if self.speed_cancel:
             self.speed_cancel.set()
         self._update_speed_buttons()
@@ -2161,7 +2175,91 @@ class App(tk.Tk):
         self.status_dot.configure(fg=color)
 
     def open_webui(self):
-        webbrowser.open(self.server_url)
+        webbrowser.open(self.server_url if self.server_ready else self.strata_url)
+
+    # ---------- Strata ----------
+
+    def pick_strata_script(self):
+        current = Path(self.strata_script.get()) if self.strata_script.get() else None
+        path = filedialog.askopenfilename(
+            parent=self, title=tr("Strata-Startskript wählen"),
+            initialdir=str(current.parent) if current and current.parent.is_dir() else None,
+            filetypes=[(tr("Startskript"), "*.bat *.cmd"), (tr("Alle Dateien"), "*.*")])
+        if path:
+            self.strata_script.set(str(Path(path)))
+            self._save_config()
+        return bool(path)
+
+    def toggle_strata(self):
+        if self.strata_proc:
+            self._log_app(tr("Strata wird beendet…"))
+            llama_strata.stop(self.strata_proc)
+            return
+        if not Path(self.strata_script.get()).is_file() and not self.pick_strata_script():
+            return
+        script = Path(self.strata_script.get())
+        port = llama_strata.script_port(script)
+        if self._port_in_use("127.0.0.1", port):
+            messagebox.showerror(tr("Start nicht möglich"), tr("Port {port} ist bereits belegt. Läuft noch ein anderer Server?", port=port))
+            return
+        if self.proc and not messagebox.askokcancel(
+                "Strata", tr("llama-server läuft noch. Beide teilen sich den VRAM, Strata lädt dann eventuell langsamer oder gar nicht.")):
+            return
+        try:
+            self.strata_proc = llama_strata.start(script)
+        except OSError as err:
+            self.strata_proc = None
+            messagebox.showerror(tr("Start fehlgeschlagen"), str(err))
+            return
+        self.strata_url = f"http://127.0.0.1:{port}"
+        self.strata_ready = False
+        self._log_app(tr("Strata startet: {script}", script=script))
+        self.strata_button.configure(text=tr("Strata beenden"))
+        threading.Thread(target=self._read_strata, args=(self.strata_proc,), daemon=True).start()
+        threading.Thread(target=self._watch_strata, args=(self.strata_proc, self.strata_url), daemon=True).start()
+
+    def _read_strata(self, proc):
+        for line in proc.stdout:
+            self.events.put(("log", re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())))
+        code = proc.wait()
+        self.events.put(lambda: self._on_strata_exit(proc, code))
+
+    def _watch_strata(self, proc, url):
+        while proc.poll() is None:
+            status, body = http_get(f"{url}/health")
+            if status == 200:
+                try:
+                    loaded = json.loads(body).get("loaded", True) is not False
+                except (ValueError, AttributeError):
+                    loaded = True
+                if loaded:
+                    self.events.put(lambda: self._on_strata_ready(proc))
+                    return
+            threading.Event().wait(1)
+
+    def _on_strata_ready(self, proc):
+        if proc is not self.strata_proc:
+            return
+        self.strata_ready = True
+        self.web_button.configure(state="normal")
+        self._log_app(tr("Strata bereit   ·   {url}", url=self.strata_url))
+
+    def _on_strata_exit(self, proc, code):
+        if proc is not self.strata_proc:
+            return
+        self.strata_proc = None
+        self.strata_ready = False
+        self.strata_button.configure(text=tr("Strata starten"))
+        if not self.server_ready:
+            self.web_button.configure(state="disabled")
+        self._log_app(tr("Strata beendet (Exit-Code {code}).", code=code))
+        self._detect_devices()
+
+    def _strata_blocks(self, title):
+        """Messungen mit Strata im Hintergrund wären verfälscht: Es belegt VRAM und Rechenzeit."""
+        if self.strata_proc:
+            messagebox.showinfo(title, tr("Strata läuft und belegt VRAM, die Messungen wären verfälscht. Beende Strata vorher."))
+        return bool(self.strata_proc)
 
     def open_chat(self):
         if self.chat_window and self.chat_window.winfo_exists():
@@ -2498,6 +2596,8 @@ class App(tk.Tk):
         if self.sweep_cancel or self.sweep_pending or self.optimize_pending or self.speed_cancel:
             messagebox.showinfo(tr("Modell optimieren"), tr("Es läuft gerade schon ein Test. Warte, bis er fertig ist."))
             return
+        if self._strata_blocks(tr("Modell optimieren")):
+            return
         if self.selected_model() and not self.model_info:  # Die Metadaten werden vielleicht gerade noch im Hintergrund gelesen.
             try:
                 self._set_model_info(self.selected_model(), read_gguf_info(self.selected_model()))
@@ -2686,6 +2786,8 @@ class App(tk.Tk):
                 errors.append(str(err))
         if errors:
             messagebox.showerror(tr("Kontext-Test nicht möglich"), "\n".join(errors))
+            return
+        if self._strata_blocks(tr("Kontext-Test")):
             return
         own_pid = self.proc.pid if self.proc else None
         others = other_llama_servers(own_pid)
@@ -3194,6 +3296,10 @@ class App(tk.Tk):
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        if self.strata_proc:
+            if not messagebox.askokcancel(tr("Beenden"), tr("Strata läuft noch und wird beim Schließen beendet.")):
+                return
+            llama_strata.stop(self.strata_proc)
         self._save_config()
         self.after_cancel(self._pump_id)
         self.destroy()
