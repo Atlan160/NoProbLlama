@@ -169,6 +169,21 @@ def spec_for_mtp_head(spec):
     return ",".join(["draft-mtp"] + [part for part in parts if part != "draft-mtp"])
 
 
+DRAFT_NAME_TYPES = (("dspark", "draft-dspark"), ("dflash", "draft-dflash"), ("eagle", "draft-eagle3"))
+
+
+def draft_spec_type(values, info):
+    """Der passende Draft für Modell und Einstellungen, leer ohne einen. Ein MTP-Kopf als Datei oder MTP-Layer im Modell ergeben draft-mtp,
+    ein anderes Draft-Modell den Typ aus seinem Dateinamen (dspark, dflash, eagle), sonst draft-simple."""
+    draft = values.get("draft_model", "").strip()
+    if draft:
+        if is_mtp_head(draft):
+            return "draft-mtp"
+        name = Path(draft).name.lower()
+        return next((spec for word, spec in DRAFT_NAME_TYPES if word in name), "draft-simple")
+    return "draft-mtp" if info and info.get("mtp_layers") else ""
+
+
 def resolve_spec_type(value, info, free_mib=None, reserve_mib=FIT_RESERVE_MIB):
     """Ersetzt auto durch den Typ, der sich für dieses Modell in den Messungen bewährt hat."""
     if value.strip() != "auto":
@@ -2030,6 +2045,9 @@ class App(tk.Tk):
         self.build_number = build
         free = [int(value) for device in devices for value in re.findall(r"(\d+) MiB free", device)]
         self.vram_free = free[0] if free else None
+        totals = [int(value) for device in devices for value in re.findall(r"\((\d+) MiB, \d+ MiB free", device)]
+        self.vram_total = totals[0] if totals else None
+        self.device_count = len(devices)
         self._schedule_preview()
         if self.sweep_pending:  # Der Kontext-Test hat auf diesen frisch gelesenen Wert gewartet.
             self._begin_sweep()
@@ -2753,6 +2771,13 @@ class App(tk.Tk):
         model = self.selected_model()
         values = self.values()
         values["spec_type"] = resolve_spec_type(values["spec_type"], self.model_info, self.vram_free, fit_reserve_mib(values["fit_target"]))
+        draft = draft_spec_type(values, self.model_info)
+        if draft and "draft-" not in values["spec_type"]:
+            # Der Draft ist von Anfang an aktiv: Er belegt VRAM, und nur so rechnen Micro-Batch und Experten-Verteilung mit ihm.
+            # Der Schritt Spekulation vergleicht später trotzdem mit und ohne.
+            others = [part.strip() for part in values["spec_type"].split(",") if part.strip() not in ("", "none", "auto")]
+            values["spec_type"] = ",".join([draft] + others)
+            self._log_app(tr("Modell optimieren: {draft} ist von Anfang an aktiv, damit sein VRAM in allen Messungen steckt.", draft=draft))
         resume = getattr(self, "optimize_resume", None)
         self.optimize_resume = None
         folder = resume[0] if resume else self._optimizer_folder(model) / f"{self._optimizer_prefix(model)}{time.strftime('%Y-%m-%d_%H-%M-%S')}"
@@ -2822,6 +2847,14 @@ class App(tk.Tk):
         trained = self.model_info.get("context")
         low = min(SWEEP_GRID[0], trained) if trained else SWEEP_GRID[0]
         return low, sweep_contexts(limit, trained)[-1], limit, trained
+
+    def optimize_vram_total(self):
+        """Größe des VRAM der ersten Karte in MiB. Mit ihr rechnet der Optimierer die MoE-Grenze aus einer Messung hoch."""
+        return getattr(self, "vram_total", None)
+
+    def optimize_single_gpu(self):
+        """Der Experten-Cache von llama.cpp arbeitet nur mit einem einzelnen Gerät."""
+        return getattr(self, "device_count", 0) == 1
 
     def optimize_moe_fields(self, count):
         return moe_fields(self.model_info, count)

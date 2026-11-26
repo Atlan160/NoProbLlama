@@ -21,6 +21,14 @@ SPEC_NEW_TEXT_TOLERANCE = 0.95  # So viel darf Spekulation bei neuem Text kosten
 TIE_TOLERANCE = 0.98
 MOE_STEP = 2
 MOE_MAX_POINTS = 9
+MOE_SAFE_STEP = 4  # Der erste Punkt liegt so viele Schichten über der Schätzung. Er soll sicher passen, damit sich aus ihm hochrechnen lässt.
+MOE_FIT_MARGIN_MIB = 512  # So viel VRAM bleibt beim Hochrechnen frei. Kolibri lief mit 534 MiB Rest noch ohne Überlauf.
+MOE_FULL_MIB = 768  # Näher an der Kartengröße meldet nvidia-smi auch Server, die schon in den RAM überlaufen. Solche Punkte taugen nicht zum Hochrechnen.
+MOE_CACHE_MARGIN_MIB = 1024  # Kolibri: 7000 MiB Cache liefen, 8500 liefen über.
+MOE_CACHE_MIN_MIB = 2048  # Kleinere Caches laden ständig Experten nach und bremsen mehr, als sie bringen.
+MOE_CACHE_STEP = 256
+OVERFLOW_PROMPT_SHARE = 0.5  # Ein übergelaufener Server liest den Prompt oft 20-mal langsamer ein.
+CPU_MOE = "cmoe"  # Messpunkt mit allen Experten im RAM, „cmoe+7000“ zusätzlich mit 7000 MiB Experten-Cache.
 UB_VALUES = ("256", "512", "1024", "2048", "4096")
 KV_VALUES = ("f16", "q8_0", "q4_0")
 SPEC_VALUES = ("none", "ngram-simple", "ngram-mod")
@@ -40,9 +48,12 @@ FULL_PROMPT_CONTEXT = 8448  # Ab hier passt der ganze Einlese-Prompt. Darunter w
 TEXTS = {
     "context": (tr("Kontextgröße"), "-c", tr("Misst das Tempo bei verschiedenen Kontextgrößen. Wähle danach die Größe, die du nutzen möchtest.")),
     "range": (tr("Kontextgröße"), "-c", tr("Wähle den Bereich, in dem gemessen werden soll. Dazwischen verteilt das Programm 7 Messpunkte.")),
-    "ncmoe": (tr("MoE-Experten"), "-ncmoe", tr("Sucht, wie viele Expertenschichten in den RAM sollten. Der beste Wert wird automatisch gewählt.")),
+    "ncmoe": (tr("MoE-Experten"), "-ncmoe", tr("Rechnet aus einer ersten Messung aus, wie viele Experten höchstens in den VRAM passen, und misst dort. "
+                                               "Passt das Modell nicht ganz in den VRAM, wird auch getestet, alle Experten in den RAM zu legen, mit und ohne "
+                                               "Experten-Cache. Der beste Wert wird automatisch gewählt.")),
     "threads": (tr("CPU-Threads"), "-t", tr("Misst, mit wie vielen CPU-Threads der Teil des Modells im RAM am schnellsten rechnet. Automatisch bleibt, solange nichts merklich schneller ist.")),
-    "ub": (tr("Micro-Batch"), "-ub", tr("Sucht das schnellste Einlesen, ohne dass das Antworttempo leidet. Der beste Wert wird automatisch gewählt.")),
+    "ub": (tr("Micro-Batch"), "-ub", tr("Sucht das schnellste Einlesen, ohne dass das Antworttempo leidet. Passt ein MoE-Modell nicht ganz in den VRAM, "
+                                        "liegen dabei alle Experten im RAM, damit nichts überläuft. Der beste Wert wird automatisch gewählt.")),
     "spec": (tr("Spekulation"), "--spec-type", tr("Misst neuen und wiederholten Text. Gewählt wird das Schnellste bei wiederholtem Text, das neuen Text höchstens 5 % kostet.")),
     "gate": (tr("Qualität"), "", ""),
     "ctk": (tr("KV-Cache K"), "-ctk", tr("Kann die Qualität beeinflussen. Wähle den Typ, den du nutzen möchtest.")),
@@ -50,17 +61,18 @@ TEXTS = {
     "result": (tr("Ergebnis"), "-c", tr("Misst alle Kontextgrößen mit den gewählten Einstellungen und vergleicht sie mit der Messung vom Anfang. Wähle rechts die Größe, die du nutzen möchtest.")),
 }
 MEANINGS = {
-    "context": tr("Wie viele Tokens das Modell gleichzeitig sehen kann: Verlauf, Dateien und die aktuelle Antwort."),
-    "ncmoe": tr("Bei wie vielen Schichten die Experten im RAM liegen. Die übrigen rechnen schneller im VRAM."),
-    "threads": tr("Wie viele CPU-Kerne mitrechnen. Zählt nur, wenn ein Teil des Modells im RAM liegt. Mehr ist nicht immer schneller."),
-    "ub": tr("Wie viele Tokens auf einmal berechnet werden. Mehr liest lange Prompts schneller ein, braucht aber VRAM."),
-    "spec": tr("Sagt die nächsten Tokens voraus und lässt das Modell sie gemeinsam prüfen. Das beschleunigt wiederholten Text."),
-    "gate": tr("Freiwillig: Die folgenden Parameter können die Antworten verändern."),
-    "ctk": tr("Datentyp der K-Werte im Kontextspeicher. Kleinere Typen sparen VRAM, sind aber ungenauer."),
-    "ctv": tr("Datentyp der V-Werte im Kontextspeicher. Sie wirken stärker auf das Ergebnis als die K-Werte."),
-    "result": tr("Misst alle Kontextgrößen noch einmal mit den gewählten Einstellungen und vergleicht sie mit dem Anfang."),
+    "context": tr("Wie viel Text das Modell auf einmal im Blick behält: Verlauf, Dateien und die aktuelle Antwort."),
+    "ncmoe": tr("Optimiert die Anzahl der Experten, die in den RAM ausgelagert werden."),
+    "threads": tr("Wie viele Prozessorkerne mitrechnen. Wichtig nur, wenn ein Teil des Modells im RAM liegt."),
+    "ub": tr("Wie viel Text auf einmal eingelesen wird. Größer liest lange Eingaben schneller, braucht aber mehr VRAM."),
+    "spec": tr("Rät die nächsten Wörter voraus, das Modell prüft sie nur noch. Beschleunigt vor allem Text, der sich wiederholt, etwa Code."),
+    "gate": tr("Freiwillig: Die folgenden Einstellungen können die Antworten verändern."),
+    "ctk": tr("Wie genau der Kontext gespeichert wird, Teil K. Ungenauer spart VRAM, kann aber die Antworten verschlechtern."),
+    "ctv": tr("Wie genau der Kontext gespeichert wird, Teil V. Wirkt stärker auf die Antworten als Teil K."),
+    "result": tr("Misst noch einmal mit allen gewählten Einstellungen und zeigt, was sich gegenüber dem Anfang verbessert hat."),
 }
 QUALITY_STEPS = ("ctk", "ctv")
+STEP_ORDER = ("context", "ub", "ncmoe", "threads", "spec", "gate", "result")
 SWEEP_STEPS = ("context", "result")
 CHOICE_STEPS = ("context", "ctk", "ctv", "result")
 
@@ -91,7 +103,8 @@ def best_point(key, points):
         return recommend_context(points)
     if key == "ncmoe":
         fine = [point for point in measured if point["tps"] >= top * MOE_TOLERANCE]
-        return max(fine, key=lambda point: int(point["value"]))
+        # Fast gleich schnell: Der Punkt mit dem wenigsten VRAM lässt Platz für mehr Kontext. Ohne Messwert zählt, wie viel im RAM liegt.
+        return min(fine, key=lambda point: (point.get("vram") is None, point.get("vram") or 0, -moe_count(point["value"], 10 ** 6)))
     if key == "ub":
         fine = [point for point in measured if point["tps"] >= top * UB_TOLERANCE]
         top_prompt = max(point.get("prompt_tps") or 0 for point in fine)
@@ -107,6 +120,121 @@ def best_point(key, points):
 def moe_plan(center, layers):
     values = (center + offset for offset in (-2 * MOE_STEP, -MOE_STEP, 0, MOE_STEP, 2 * MOE_STEP))
     return sorted({min(layers, max(0, value)) for value in values})
+
+
+def moe_count(value, layers):
+    """Zahl der Schichten, deren Experten im RAM liegen. -cmoe legt alle dorthin."""
+    return layers if str(value).startswith(CPU_MOE) else int(value)
+
+
+def moe_cache_of(value):
+    value = str(value)
+    return int(value.split("+", 1)[1]) if value.startswith(CPU_MOE + "+") else 0
+
+
+def moe_label(value):
+    value = str(value)
+    if value == CPU_MOE:
+        return tr("alle")
+    if value.startswith(CPU_MOE + "+"):
+        return tr("alle, Cache {mib} MiB", mib=moe_cache_of(value))
+    return value
+
+
+def moe_sort_key(point):
+    """Zahlen aufsteigend, danach -cmoe ohne und mit Cache."""
+    value = str(point.get("value", ""))
+    return (0, int(value), 0) if value.isdigit() else (1, 0, moe_cache_of(value))
+
+
+def moe_values_text(values, info):
+    """Die MoE-Verteilung als kurzer Text: „40“, „alle“ oder „alle, Cache 7000 MiB“."""
+    if values.get("cpu_moe"):
+        cache = str(values.get("moe_cache", "")).strip()
+        return moe_label(CPU_MOE + (f"+{cache}" if cache.isdigit() and int(cache) > 0 else ""))
+    if info.get("loop"):
+        count = llama_loop.offload_count(info, values.get("override_tensor", ""))
+        return str(count) if count else ""
+    return str(values.get("n_cpu_moe", "")).strip()
+
+
+def moe_layer_sizes(info):
+    """MiB der Experten je Schicht in der Reihenfolge, in der sie in den RAM wandern."""
+    by_layer = info.get("expert_by_layer") or {}
+    average = info.get("expert_mib", 0) / max(1, info.get("expert_layers") or 1)
+    return [by_layer.get(layer, by_layer.get(str(layer), average)) for layer in llama_loop.offload_order(info)]
+
+
+def moe_fit_count(count, vram, sizes, total):
+    """Kleinste Zahl Expertenschichten im RAM, bei der alles in den VRAM passt. Hochgerechnet aus einem gemessenen Punkt:
+    count Schichten im RAM belegten vram MiB. Jede Schicht, die auf die GPU wandert, kommt mit ihrer Größe dazu."""
+    limit = total - MOE_FIT_MARGIN_MIB
+    for candidate in range(len(sizes) + 1):
+        if vram + sum(sizes[candidate:count]) - sum(sizes[count:candidate]) <= limit:
+            return candidate
+    return len(sizes)
+
+
+def mark_overflow(points, total):
+    """Übergelaufene Punkte: nvidia-smi meldet die Karte voll, und der Prompt läuft viel langsamer als beim besten Punkt.
+    Unter Windows legt der Treiber dann einen Teil in den RAM, ohne Fehler. Solche Punkte zählen nicht als Ergebnis."""
+    if not total:
+        return
+    measured = ok_points(points)
+    top_prompt = max((point.get("prompt_tps") or 0 for point in measured), default=0)
+    for point in measured:
+        full = (point.get("vram") or 0) >= total - MOE_FULL_MIB
+        if full and top_prompt and (point.get("prompt_tps") or 0) < top_prompt * OVERFLOW_PROMPT_SHARE:
+            point["state"] = tr("VRAM übergelaufen")
+            point["overflow"] = True
+
+
+def moe_start(estimate, layers, total):
+    """Erste Messpunkte. Mit bekannter Kartengröße ein sicherer Punkt über der Schätzung, aus dem sich die Grenze hochrechnen lässt.
+    Passt das Modell laut Schätzung nicht ganz in den VRAM, kommt -cmoe dazu. Ohne Kartengröße wie bisher um die Schätzung herum."""
+    plan = [min(layers, estimate + MOE_SAFE_STEP)] if total else moe_plan(estimate, layers)
+    return [str(value) for value in plan] + ([CPU_MOE] if estimate > 0 else [])
+
+
+def moe_next(points, layers, sizes, total, cache_ok):
+    """Nächste Messpunkte nach den bisherigen. Leer, wenn die Suche fertig ist.
+    Aus dem Punkt, der am knappsten sicher in den VRAM passt, wird die Grenze berechnet und dort sowie zwei Schichten darüber gemessen.
+    Liegen Experten im RAM, kommt -cmoe mit einem Cache dazu, der den übrigen VRAM füllt."""
+    tried = {str(point["value"]) for point in points}
+    room = MOE_MAX_POINTS - len(points)
+    if room <= 0:
+        return []
+    measured = ok_points(points)
+    if not total or (measured and not any(point.get("vram") for point in measured)):  # Ohne VRAM-Werte (keine NVIDIA-Karte) wie bisher.
+        return [str(value) for value in moe_more([point for point in points if str(point["value"]).isdigit()], layers)][:room]
+    numbers = [point for point in measured if str(point["value"]).isdigit()]
+    safe = [point for point in numbers if point.get("vram") and point["vram"] < total - MOE_FULL_MIB]
+    wanted = []
+    fit = None
+    if safe:
+        base = min(safe, key=lambda point: int(point["value"]))  # Am nächsten an der Grenze, also am genauesten.
+        fit = moe_fit_count(int(base["value"]), base["vram"], sizes, total)
+        wanted += [fit, min(layers, fit + MOE_STEP)]
+        ordered = sorted(int(point["value"]) for point in numbers)
+        best = int(max(numbers, key=lambda point: point["tps"])["value"])
+        if len(ordered) >= 2 and best == ordered[-1] and best >= fit + MOE_STEP and best < layers:  # Mehr im RAM war am schnellsten: weiter in diese Richtung.
+            wanted.append(min(layers, best + MOE_STEP))
+        if fit > 0:
+            wanted.append(CPU_MOE)
+    else:  # Noch kein Punkt passt sicher: weiter in Richtung RAM.
+        highest = max((int(point["value"]) for point in points if str(point["value"]).isdigit()), default=-MOE_SAFE_STEP)
+        if highest < layers:
+            wanted.append(min(layers, highest + MOE_SAFE_STEP))
+    cpu = next((point for point in measured if str(point["value"]) == CPU_MOE), None)
+    if cache_ok and cpu and cpu.get("vram") and fit != 0:
+        cache = (total - cpu["vram"] - MOE_CACHE_MARGIN_MIB) // MOE_CACHE_STEP * MOE_CACHE_STEP
+        for point in points:  # Lief ein Cache über, kommt ein kleinerer dran.
+            if point.get("overflow") and moe_cache_of(point["value"]):
+                cache = min(cache, int(moe_cache_of(point["value"]) * 0.75) // MOE_CACHE_STEP * MOE_CACHE_STEP)
+        if cache >= MOE_CACHE_MIN_MIB:
+            wanted.append(f"{CPU_MOE}+{cache}")
+    fresh = [value for value in dict.fromkeys(str(value) for value in wanted) if value not in tried]
+    return fresh[:room]
 
 
 def moe_more(points, layers):
@@ -234,7 +362,9 @@ class OptimizeWindow(tk.Toplevel):
         if resume:
             self._restore(resume)
             return
-        for key in ("context", "ncmoe", "threads", "ub", "spec", "gate", "result"):
+        # Der Micro-Batch kommt vor den Experten: Er bestimmt die Größe des Rechenpuffers im VRAM, und mit dem fertigen Wert lässt sich
+        # die Grenze für die Experten genau berechnen. Umgekehrt könnte ein größerer Micro-Batch die gewählte Verteilung überlaufen lassen.
+        for key in STEP_ORDER:
             if key != "ncmoe" or info.get("experts"):  # Normale Modelle haben keine Experten, die sich verteilen ließen.
                 self.steps.append(self._new_step(key))
         self._refresh_list()
@@ -249,10 +379,10 @@ class OptimizeWindow(tk.Toplevel):
         self.stamp = report.get("time") or self.stamp
         self.saved_profile = report.get("profile") or ""
         later = any(key in saved for key in ("ctk", "ctv", "c", "final", "result"))
-        for key in ("context", "ncmoe", "threads", "ub", "spec", "gate", "ctk", "ctv", "result"):
+        for key in STEP_ORDER[:-1] + QUALITY_STEPS + ("result",):
             if key == "ncmoe" and not self.info.get("experts"):
                 continue
-            if key == "threads" and key not in saved and any(name in saved for name in ("ub", "spec")):
+            if key == "threads" and key not in saved and "spec" in saved:
                 # Ältere Läufe kennen den Schritt nicht. Nachträglich messen hieße, alles danach zu wiederholen.
                 step = self._new_step(key)
                 step.update(done=True, skipped=True)
@@ -292,6 +422,12 @@ class OptimizeWindow(tk.Toplevel):
             return
         waiting.update(points=[], selected=None, skipped=False)
         waiting.pop("sweep", None)
+        for later in self.steps[self.steps.index(waiting) + 1:]:
+            # Nur bei Läufen aus älteren Versionen, die den Micro-Batch erst nach den Experten maßen: Was danach kommt, hängt vom
+            # neu gemessenen Schritt ab und wird wiederholt.
+            if later["done"]:
+                later.update(points=[], selected=None, done=False, skipped=False)
+                later.pop("sweep", None)
         self.status_var.set(tr("Lauf vom {time} fortgesetzt. Die gemessenen Schritte bleiben.", time=self.stamp))
         self._begin(waiting)
 
@@ -574,8 +710,13 @@ class OptimizeWindow(tk.Toplevel):
         rows = [("-c", "ctx_size")] + [(other["flag"], self._start_value(other["key"])) for other in self.steps
                                        if other["points"] and other["key"] not in ("context", "gate", "result")]
         for number, (flag, name) in enumerate(rows, start=1):
-            before = str(self.start_values.get(name, "")).strip() or tr("Standard")
-            chosen = str(self.current.get(name, "")).strip() or tr("Standard")
+            if name == "n_cpu_moe":  # Das Ergebnis kann auch -cmoe mit Cache sein, das steht in anderen Feldern.
+                flag = tr("MoE-Experten")
+                before = moe_values_text(self.start_values, self.info) or tr("Standard")
+                chosen = moe_values_text(self.current, self.info) or tr("Standard")
+            else:
+                before = str(self.start_values.get(name, "")).strip() or tr("Standard")
+                chosen = str(self.current.get(name, "")).strip() or tr("Standard")
             ttk.Label(self.params, text=flag, style="Flag.TLabel").grid(row=number, column=0, sticky="w", padx=(0, 14), pady=1)
             ttk.Label(self.params, text=before).grid(row=number, column=1, sticky="w", padx=(0, 14))
             ttk.Label(self.params, text=chosen, font=("Segoe UI", 9, "bold") if chosen != before else None).grid(row=number, column=2, sticky="w")
@@ -662,11 +803,13 @@ class OptimizeWindow(tk.Toplevel):
         if key == "context":
             settings.update(self._moe_settings(settings, context))
         elif key == "ncmoe":
-            settings.update(self.app.optimize_moe_fields(int(value)))
+            settings.update(self._moe_value_fields(value))
         elif key == "threads":
             settings["threads"] = "" if value == "auto" else str(value)
         elif key == "ub":
             settings["ubatch"] = str(value)
+            if self._moe_needed():  # Alle Experten im RAM: So läuft kein Micro-Batch in den VRAM-Überlauf, und der Vergleich bleibt fair.
+                settings.update(self._moe_value_fields(CPU_MOE))
             batch = settings.get("batch", "").strip()
             # llama.cpp kappt -ub auf -b, und -b steht ohne Angabe auf 2048. Ohne Anheben wäre 4096 nur eine zweite Messung von 2048.
             if (batch.isdigit() and int(batch) < int(value)) or (not batch and int(value) > 2048):
@@ -678,6 +821,35 @@ class OptimizeWindow(tk.Toplevel):
         elif key == "ctv":
             settings["cache_v"] = str(value)
         return settings, context, key == "spec"
+
+    def _moe_value_fields(self, value):
+        """Felder für einen Messpunkt des MoE-Schritts: eine Zahl Schichten im RAM, -cmoe oder -cmoe mit Cache."""
+        value = str(value)
+        if value.startswith(CPU_MOE):
+            cache = moe_cache_of(value)
+            return {"ngl": "all", "cpu_moe": "1", "n_cpu_moe": "", "override_tensor": "", "moe_cache": str(cache) if cache else ""}
+        return {**self.app.optimize_moe_fields(int(value)), "moe_cache": ""}
+
+    def _ub_cpu_point(self):
+        """Der gewählte Punkt des Micro-Batch-Schritts, wenn er mit allen Experten im RAM gemessen wurde. Als Punkt „alle“ für den MoE-Schritt."""
+        ub = next((other for other in self.steps if other["key"] == "ub" and other["done"] and not other["skipped"]), None)
+        point = next((p for p in ub["points"] if str(p.get("value")) == str(ub["selected"])), None) if ub else None
+        if not point or point.get("state") != "OK" or point.get("settings", {}).get("cpu_moe") != "1":
+            return None
+        return {**point, "value": CPU_MOE, "label": moe_label(CPU_MOE), "reused": True}
+
+    def _moe_needed(self):
+        """Passt das MoE-Modell laut Schätzung nicht ganz in den VRAM? Dann müssen Experten in den RAM."""
+        if not self.info.get("expert_layers"):
+            return False
+        suggestion = self.app.optimize_moe_suggestion(self.current, int(self.current["ctx_size"]), self.free)
+        return bool(suggestion and suggestion["n_cpu_moe"] > 0)
+
+    def _moe_more(self, step):
+        """Markiert übergelaufene Punkte und liefert die nächsten Messpunkte des MoE-Schritts."""
+        total = self.app.optimize_vram_total()
+        mark_overflow(step["points"], total)
+        return moe_next(step["points"], self.info["expert_layers"], moe_layer_sizes(self.info), total, self.app.optimize_single_gpu())
 
     def _moe_settings(self, settings, context):
         """Ohne eigene MoE-Felder bekommt jede Kontextgröße die passende Verteilung, sonst würde --fit das Modell ausbremsen."""
@@ -691,14 +863,11 @@ class OptimizeWindow(tk.Toplevel):
         if key == "context":
             return range_contexts(*self.range, self.app.optimize_limit(self.current))
         if key == "ncmoe":
-            current = self.current.get("n_cpu_moe", "").strip()
-            if self.info.get("loop"):
-                count = llama_loop.offload_count(self.info, self.current.get("override_tensor", ""))
-                current = str(count) if count else ""
+            # Die Messreihe richtet sich nach Modell, Kontext und freiem VRAM, nicht nach dem bisherigen Wert. Der lag oft schon im Überlauf.
             layers = self.info["expert_layers"]
             suggestion = self.app.optimize_moe_suggestion(self.current, int(self.current["ctx_size"]), self.free)
-            center = int(current) if current.isdigit() else suggestion["n_cpu_moe"] if suggestion else layers // 2
-            return moe_plan(center, layers)
+            estimate = suggestion["n_cpu_moe"] if suggestion else layers // 2
+            return moe_start(estimate, layers, self.app.optimize_vram_total())
         if key == "threads":
             return thread_plan(self.app.optimize_cores(), self.current.get("threads", "").strip())
         if key == "ub":
@@ -752,7 +921,13 @@ class OptimizeWindow(tk.Toplevel):
                              "free": self.free, "contexts": [], "points": step["points"], "complete": False, "image": step["image"]}
             if step["key"] == "result":
                 step["sweep"]["baseline"] = self.steps[0]["points"]  # Dieselbe Liste: Nachgemessene Vergleichspunkte erscheinen sofort im Diagramm.
-        self._measure(step, self._plan(step))
+        values = self._plan(step)
+        if step["key"] == "ncmoe":
+            reused = self._ub_cpu_point()
+            if reused:  # Dieselben Einstellungen wurden beim Micro-Batch schon gemessen.
+                step["points"].append(reused)
+                values = [value for value in values if value != CPU_MOE]
+        self._measure(step, values)
 
     def _cpu_share(self):
         """Rechnet bei der gewählten Kontextgröße ein Teil des Modells auf der CPU? Experten im RAM oder ein Modell, das nicht ganz in den VRAM passt."""
@@ -803,8 +978,10 @@ class OptimizeWindow(tk.Toplevel):
             if cancel.is_set():
                 break
             point["value"] = str(value)
-            point["label"] = llama_plot.compact_tokens(int(value)) if target["key"] in SWEEP_STEPS else tr(str(value))
-            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "n_cpu_moe", "override_tensor", "threads", "ubatch", "batch", "spec_type", "cache_k", "cache_v")}
+            point["label"] = (llama_plot.compact_tokens(int(value)) if target["key"] in SWEEP_STEPS else moe_label(value) if target["key"] == "ncmoe"
+                              else tr(str(value)))
+            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache", "threads", "ubatch", "batch",
+                                                                         "spec_type", "cache_k", "cache_v")}
             point["seconds"] = round(time.perf_counter() - started, 1)
             self.app.events.put(lambda p=point, at=position, into=target: self._on_point(into, p, at))
         self.app.events.put(lambda: self._on_measured(step, cancel.is_set()))
@@ -829,6 +1006,8 @@ class OptimizeWindow(tk.Toplevel):
         step["points"].append(point)
         if step["key"] in SWEEP_STEPS:  # Nachgemessene Punkte reihen sich nach der Größe ein, sonst springt die Linie im Diagramm.
             step["points"].sort(key=lambda item: item["requested"])
+        elif step["key"] == "ncmoe":  # Die Grenze steht erst nach dem ersten Punkt fest, die Reihenfolge der Messung ist also zufällig.
+            step["points"].sort(key=moe_sort_key)
         self.bar.configure(value=at)
         if point.get("error"):
             self.app._log_app(tr("Optimieren, {flag} {value}: {error}", flag=step['flag'], value=point['value'], error=point['error']))
@@ -890,8 +1069,8 @@ class OptimizeWindow(tk.Toplevel):
             return
         key = step["key"]
         if key == "ncmoe":
-            more = moe_more(step["points"], self.info["expert_layers"])
-            if more:  # Das Beste lag am Rand, die Suche geht in dieser Richtung weiter.
+            more = self._moe_more(step)
+            if more:  # Nach dem ersten Punkt steht die Grenze fest, danach folgen -cmoe und der Cache.
                 self._measure(step, more)
                 return
         best = best_point(key, step["points"])
@@ -904,7 +1083,7 @@ class OptimizeWindow(tk.Toplevel):
             self.app._log_app(tr("Optimieren: {flag} ohne Ergebnis, der bisherige Wert bleibt.", flag=step['flag']))
         else:
             step["selected"] = best["value"]
-            self.current.update({name: value for name, value in best["settings"].items() if name in self._fields(key)})
+            self.current.update({name: best["settings"].get(name, "") for name in self._fields(key)})
             self.app._log_app(tr("Optimieren: {flag} {value} gewählt.", flag=step['flag'], value=best['value']))
         self._persist(step)
         self._fill_table(step)
@@ -912,7 +1091,7 @@ class OptimizeWindow(tk.Toplevel):
 
     @staticmethod
     def _fields(key):
-        return {"ncmoe": ("ngl", "n_cpu_moe", "override_tensor"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
+        return {"ncmoe": ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
 
     def _await_choice(self, step, best):
         """Bei den Kontextgrößen ist die Empfehlung vorgewählt. Bei KV-Typen bleibt der bisherige Wert, weil sie die Qualität berühren."""
@@ -1018,7 +1197,7 @@ class OptimizeWindow(tk.Toplevel):
         if step["key"] in CHOICE_STEPS:
             self._apply_choice(step)
         else:
-            self.current.update({name: value for name, value in point["settings"].items() if name in self._fields(step["key"])})
+            self.current.update({name: point["settings"].get(name, "") for name in self._fields(step["key"])})
             self.app._log_app(tr("Optimieren: {flag} {value} gewählt.", flag=step['flag'], value=point['value']))
         if self.steps[-1]["done"]:
             self.final_changed = True

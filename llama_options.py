@@ -129,7 +129,8 @@ _START = [
         pattern=INT, default="-1 = automatisch", speed=1, memory=1,
         speed_note="Die einzelne Anfrage wird nicht schneller. Parallel laufende Anfragen teilen sich die Rechenleistung.",
         memory_note="Im gemeinsamen KV-Puffer teilen sich alle Slots die eingestellte Kontextgröße.",
-        tip="Automatisch passt für OpenCode. 1 bietet sich an, wenn nur ein einzelner Client läuft und du Tempo messen willst."),
+        tip="Automatisch passt für OpenCode. 1 schaltet den gemeinsamen KV-Puffer ab, das kann bremsen: Mit Kolibri sank das Tempo von "
+            "31 auf 21 Tok/s. Mit -np 1 und gemeinsamem KV-Puffer an blieb es gleich."),
     Opt("host", "--host", "Host",
         "127.0.0.1: nur dieser PC. 0.0.0.0: auch aus dem Netzwerk erreichbar, dann unbedingt mit API-Key.",
         "Netzwerkadresse, auf der der Server erreichbar ist.", default="127.0.0.1"),
@@ -149,16 +150,17 @@ _START = [
 
 _GPU = [
     Opt("cpu_moe", "-cmoe", "MoE: Experten in den RAM",
-        "Nur MoE-Modelle: Ein Haken, keine Zahl. Sinnvoll, wenn der VRAM für anderes frei bleiben soll. Sonst ist -ncmoe schneller.",
+        "Nur MoE-Modelle: Ein Haken, keine Zahl. Spart VRAM. Zusammen mit dem Experten-Cache kann es das Schnellste sein, allein ist ein passendes -ncmoe meist schneller.",
         "MoE-Modelle bestehen aus immer aktiven Teilen und vielen Experten, von denen pro Token nur wenige rechnen. Diese Option "
         "legt alle Experten in den RAM. Attention, Router und die übrigen immer aktiven Teile bleiben auf der GPU.",
         kind="flag", default="aus", speed=3, memory=3,
         speed_note="Gemessen mit Qwen3.6-35B-A3B auf einer RTX 4070: 32 Tok/s mit nur rund 3 GB VRAM. Das ist deutlich mehr als "
-                   "--fit allein mit 20 Tok/s, aber weniger als -ncmoe 30 mit 41 Tok/s.",
+                   "--fit allein mit 20 Tok/s, aber weniger als -ncmoe 30 mit 41 Tok/s. Bei Kolibri 1.1 IQ4_XS: allein 42 Tok/s, "
+                   "-ncmoe 40 ergibt 51 und -cmoe mit 7000 MiB Experten-Cache 77 Tok/s.",
         quality_note="Keine Wirkung, es ändert nur den Ablageort.",
         memory_note="Spart sehr viel VRAM. Der RAM muss dafür alle Experten aufnehmen, grob die Dateigröße des Modells.",
-        tip="Anhaken, wenn du den VRAM für andere Programme brauchst. Wenn du maximales Tempo willst, lass den Haken weg und "
-            "nutze -ncmoe. Beides gleichzeitig ergibt keinen Sinn."),
+        tip="Modell optimieren misst -cmoe mit und ohne Experten-Cache, wenn das Modell nicht ganz in den VRAM passt. "
+            "Zusammen mit -ncmoe ergibt es keinen Sinn."),
     Opt("n_cpu_moe", "-ncmoe", "MoE: Layer mit Experten im RAM",
         "Nur MoE-Modelle: Anzahl der Layer, deren Experten in den RAM kommen. Kleiner ist schneller, bis der VRAM voll ist. Den Wert für dein Modell berechnet das ?-Fenster.",
         "Feinere Variante von -cmoe. Die Zahl sagt, bei wie vielen Layern die Experten in den RAM wandern, gezählt ab dem ersten "
@@ -173,21 +175,22 @@ _GPU = [
             "senken und --fit ausschalten, dann im Speedtest prüfen. Bricht das Tempo ein, zurück zum vorherigen Wert. Andere "
             "Programme und ein größerer Kontext verringern den Platz."),
     Opt("moe_cache", "--moe-cache-mib", "MoE: Experten-Cache (MiB)",
-        "Nur MoE-Modelle: Eingabe in MiB. Auf einer RTX 4070 brachte er keinen Vorteil, kleine Werte machten sogar langsamer. Im Zweifel leer lassen.",
+        "Nur MoE-Modelle, am besten mit -cmoe: Eingabe in MiB. Bei Kolibri brachte er auf einer RTX 4070 das 2,5-Fache, bei Qwen3.6 nichts. Zu kleine Werte bremsen.",
         "Ein Zwischenspeicher im VRAM für Experten, die im RAM liegen. Häufig genutzte Experten bleiben dort, selten genutzte "
         "werden verdrängt. Er arbeitet nur bei Batches bis 32 Tokens, wirkt also auf die Antwort, kaum auf lange Prompts. "
         "Aktuell nur mit einem einzelnen Gerät.",
         pattern=INT, default="0 = aus", speed=2, memory=2,
-        speed_note="Gemessen mit Qwen3.6-35B-A3B auf einer RTX 4070, zusammen mit -cmoe: 1000 MiB ergeben 14 Tok/s, 2520 MiB 20, "
+        speed_note="Kolibri 1.1 IQ4_XS auf einer RTX 4070 mit -cmoe: ohne Cache 42 Tok/s, mit 7000 MiB 77 Tok/s bei gleichen Antworten. "
+                   "8500 MiB ließen den VRAM überlaufen, das Einlesen fiel von 2200 auf 240 Tok/s. Zu -ncmoe 32 dazu bremsten 1500 MiB von 31 auf 18 Tok/s. "
+                   "Qwen3.6-35B-A3B, zusammen mit -cmoe: 1000 MiB ergeben 14 Tok/s, 2520 MiB 20, "
                    "4000 MiB 25, 6000 MiB schwankend 31 bis 47 und 7500 MiB 37. Ohne Cache sind es 32, mit -ncmoe 30 ohne Cache "
                    "41 Tok/s. Zu kleine Caches bremsen, weil ständig Experten über PCIe nachgeladen werden. Auf großen Karten mit "
                    "viel größeren Modellen maßen die Entwickler dagegen bis zu 2,2-fache Geschwindigkeit (PR #29887).",
         quality_note="Soll das Ergebnis nicht verändern. Ein Tester sah einmal entartete Ausgabe, die Ursache ist unbestätigt. "
                      "Prüfe die ersten Antworten deshalb kurz.",
         memory_note="Belegt genau den eingestellten VRAM. Mit --fit bleiben dafür weniger ganze Expertenschichten auf der GPU.",
-        tip="Lass das Feld zuerst leer und nutze -ncmoe. Lohnt sich vor allem, wenn das Modell so groß ist, dass kaum "
-            "Expertenschichten in den VRAM passen. Dann mit -cmoe testen und fast den ganzen freien VRAM geben, bei 12 GB etwa "
-            "6000 bis 7500. Die Faustregel der Entwickler von 10 % der Expertengröße war hier zu klein: 2520 MiB machten das "
+        tip="Modell optimieren misst ihn mit -cmoe und berechnet die Größe aus dem VRAM, der danach frei ist, abzüglich 1 GB Reserve. "
+            "Von Hand: mit -cmoe fast den ganzen freien VRAM geben, bei 12 GB etwa 6000 bis 7000. Die Faustregel der Entwickler von 10 % der Expertengröße war hier zu klein: 2520 MiB machten das "
             "Modell um 40 % langsamer. Mit -lv 4 erscheint die Trefferquote im Log."),
     Opt("n_cpu_ffn", "-ncffn", "FFN-Layer im RAM",
         "Nur normale Modelle: Die FFN-Gewichte der ersten N Layer in den RAM. Spart VRAM, kostet aber Tempo.",
