@@ -81,6 +81,7 @@ PROJECTOR_ARCHITECTURES = ("clip", "mtmd")
 FIT_RESERVE_MIB = 1024  # Gilt in llama.cpp, wenn das Feld --fit-target leer ist.
 FIT_SMALL_RESERVE_MIB = 256  # Unsere Vorgabe. Darüber weist die VRAM-Prüfung auf das Feld hin.
 BUFFER_RESERVE_MIB = 350  # Zusatz bei Experten im RAM, gemessen mit Qwen3.6-35B-A3B. Normale Modelle brauchen ihn nicht.
+LOAD_NONE_RAM_RESERVE_MIB = 4096  # So viel RAM soll neben den ausgelagerten Experten frei bleiben, sonst bleibt es bei mmap.
 AUTO_PARALLEL = 4  # Ohne -np legt llama-server 4 Slots an (n_parallel = auto).
 FIT_MIN_CONTEXT = 4096  # Standardwert von --fit-ctx
 KV_TYPE_BITS = {"f32": 32, "f16": 16, "bf16": 16, "q8_0": 8, "q4_0": 4, "q4_1": 4, "iq4_nl": 4, "q5_0": 5, "q5_1": 5}
@@ -651,6 +652,38 @@ def experts_on_cpu(info, values):
     n_cpu_moe = values.get("n_cpu_moe", "").strip()
     found = set(layers[:int(n_cpu_moe)]) if n_cpu_moe.isdigit() else set()
     return found | llama_loop.cpu_layers(values.get("override_tensor", ""), layers)
+
+
+def free_ram_mib():
+    """Verfügbarer Arbeitsspeicher laut Windows (inklusive Datei-Cache, den Windows sofort hergibt), oder None."""
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    status = MemoryStatus(dwLength=ctypes.sizeof(MemoryStatus))
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys / 1024 ** 2
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def resolve_load_mode(value, info, values, free_mib=None):
+    """Leeres Feld: liegen Experten im RAM und passen sie hinein, lädt llama.cpp sie mit -lm none gleich ganz in den RAM.
+    Mit mmap (Standard) liest Windows sie erst bei Benutzung aus der Datei und wirft sie bei Speicherdruck wieder hinaus.
+    Gemessen mit Kolibri IQ4_XS: none gleichmäßig 30 Tok/s, mmap je nach Speicherlage 24 bis 33. Gesetzte Werte bleiben, wie sie sind."""
+    value = (value or "").strip()
+    if value or not info:
+        return value
+    on_cpu = experts_on_cpu(info, values)
+    if not on_cpu:
+        return ""
+    needed = sum(expert_layer_mib(info, layer) for layer in on_cpu) + LOAD_NONE_RAM_RESERVE_MIB
+    return "none" if free_mib is None or needed <= free_mib else ""
 
 
 def moe_fields(info, count):
@@ -1793,7 +1826,12 @@ class App(tk.Tk):
         values = self.values()
         values["spec_type"] = resolve_spec_type(values["spec_type"], self.model_info, self.vram_free,
                                                 fit_reserve_mib(values["fit_target"]))
+        values["load_mode"] = resolve_load_mode(values.get("load_mode", ""), self.model_info, values, self._ram_for_start())
         return with_system_prompt(build_args(self.exe_path(), self.selected_model(), values), values, self.model_info, write)
+
+    def _ram_for_start(self):
+        """Freier RAM für die Entscheidung über -lm none. Läuft der eigene Server, ist sein RAM belegt, dann gilt die Entscheidung vom Start."""
+        return None if self.proc else free_ram_mib()
 
     def _schedule_preview(self):
         if not self._preview_pending and hasattr(self, "preview"):
@@ -2943,7 +2981,8 @@ class App(tk.Tk):
         port = free_port()
         url = f"http://127.0.0.1:{port}"
         api_key = values["api_key"].strip()
-        args = build_args(exe, model, {**values, "ctx_size": str(requested), "host": "127.0.0.1", "port": str(port)})
+        load_mode = resolve_load_mode(values.get("load_mode", ""), self.model_info, values, free_ram_mib())
+        args = build_args(exe, model, {**values, "ctx_size": str(requested), "host": "127.0.0.1", "port": str(port), "load_mode": load_mode})
         point = {"requested": requested, "ctx": requested, "state": tr("Fehler")}
         phases = point["phases"] = {}  # Sekunden je Abschnitt, damit sich sehen lässt, wohin die Zeit eines Messpunkts geht.
         mark = [time.perf_counter()]

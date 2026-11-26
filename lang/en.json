@@ -611,10 +611,10 @@
   "Verteilt das Modell im angegebenen Verhältnis auf die GPUs.": "Distributes the model across the GPUs in the given ratio.",
   "Wirkt nur mit mehreren GPUs.": "Only has an effect with several GPUs.",
   "Lademodus": "Load mode",
-  "mlock verhindert das Auslagern aus dem RAM, sinnvoll bei CPU-Anteil und knappem RAM.": "mlock prevents swapping out of RAM, useful with a CPU share and little RAM.",
-  "Wie die Modelldatei in den Speicher kommt. mmap blendet sie ein, mlock hält sie fest im RAM.": "How the model file gets into memory. mmap maps it, mlock keeps it firmly in RAM.",
-  "Beeinflusst vor allem die Ladezeit. mlock verhindert Einbrüche durch Auslagern.": "Mainly affects the load time. mlock prevents slowdowns caused by swapping.",
-  "Mit mlock bleibt der RAM dauerhaft belegt.": "With mlock, the RAM stays permanently in use.",
+  "Leer: Liegen Experten im RAM, setzt das Programm none, sonst gilt auto. none lädt den RAM-Teil gleich ganz, schneller bei MoE mit Auslagerung.": "Empty: if experts are in RAM, the program sets none, otherwise auto applies. none loads the RAM part completely, faster for MoE with offloading.",
+  "Wie die Modelldatei in den Speicher kommt. mmap blendet sie ein und liest erst bei Bedarf, none lädt sie beim Start komplett, mlock hält sie fest im RAM. Bei Experten im RAM liest mmap sie erst während der ersten Antworten nach und verliert sie bei Speicherdruck wieder, das bremst. Deshalb setzt das Programm dann none, wenn die Experten mit 4 GB Reserve in den freien RAM passen. Gemessen mit Kolibri IQ4_XS und -ncmoe 32: mit none gleichmäßig 30 Tok/s, mit mmap je nach Speicherlage 24 bis 33 Tok/s.": "How the model file gets into memory. mmap maps it and reads on demand, none loads it completely at start, mlock keeps it firmly in RAM. With experts in RAM, mmap only reads them during the first answers and loses them again under memory pressure, which slows things down. So the program then sets none, if the experts fit into free RAM with 4 GB to spare. Measured with Kolibri IQ4_XS and -ncmoe 32: with none a steady 30 tok/s, with mmap 24 to 33 tok/s depending on memory.",
+  "Bei MoE-Modellen mit Experten im RAM spürbar: Mit none bricht das Tempo nicht mehr ein. Sonst wirkt es vor allem auf die Ladezeit.": "Noticeable for MoE models with experts in RAM: with none the speed no longer drops. Otherwise it mainly affects the load time.",
+  "none belegt nur den RAM-Teil des Modells. Mit mmap bleibt oft die ganze Datei im RAM eingeblendet, auch was schon im VRAM liegt.": "none only occupies the model's RAM part. With mmap, often the whole file stays mapped in RAM, including what is already in VRAM.",
   "Gemeinsamer KV-Puffer": "Shared KV buffer",
   "an: Alle Slots teilen sich den Kontext. aus: Jeder Slot bekommt einen festen Anteil.": "on: all slots share the context. off: every slot gets a fixed share.",
   "Legt fest, ob die Slots einen gemeinsamen Speicherbereich für den Kontext nutzen.": "Sets whether the slots use a shared memory area for the context.",
@@ -1014,6 +1014,7 @@
   "Prompt wird {seconds} s lang eingelesen": "Reading the prompt for {seconds} s",
   "\nGewählt wegen der NVIDIA-Grafikkarte.": "\nChosen because of the NVIDIA graphics card.",
   "\nGewählt, weil keine NVIDIA-Karte gefunden wurde: Vulkan läuft auf AMD- und Intel-Grafik. Für neuere Radeon-Karten gibt es auch eine ROCm-Version auf GitHub, die beim Einlesen oft schneller ist.": "\nChosen because no NVIDIA card was found: Vulkan runs on AMD and Intel graphics. For newer Radeon cards there is also a ROCm build on GitHub, which is often faster at reading prompts.",
-  "\nKeine passende Grafikkarte gefunden, deshalb die Version nur für den Prozessor.": "\nNo suitable graphics card found, so this is the processor-only build."
+  "\nKeine passende Grafikkarte gefunden, deshalb die Version nur für den Prozessor.": "\nNo suitable graphics card found, so this is the processor-only build.",
+  "auto, bei Experten im RAM none (eine Funktion dieses Programms)": "auto, none with experts in RAM (a feature of this program)"
  }
 }

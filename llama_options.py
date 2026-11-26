@@ -297,11 +297,15 @@ _GPU = [
         "Verteilt das Modell im angegebenen Verhältnis auf die GPUs.",
         speed=1, memory=1, speed_note=ONLY_MULTI_GPU, memory_note=ONLY_MULTI_GPU),
     Opt("load_mode", "-lm", "Lademodus",
-        "mlock verhindert das Auslagern aus dem RAM, sinnvoll bei CPU-Anteil und knappem RAM.",
-        "Wie die Modelldatei in den Speicher kommt. mmap blendet sie ein, mlock hält sie fest im RAM.",
-        kind="choice", values=("", "auto", "none", "mmap", "mlock", "mmap+mlock", "dio"), default="auto", speed=1, memory=1,
-        speed_note="Beeinflusst vor allem die Ladezeit. mlock verhindert Einbrüche durch Auslagern.",
-        memory_note="Mit mlock bleibt der RAM dauerhaft belegt."),
+        "Leer: Liegen Experten im RAM, setzt das Programm none, sonst gilt auto. none lädt den RAM-Teil gleich ganz, schneller bei MoE mit Auslagerung.",
+        "Wie die Modelldatei in den Speicher kommt. mmap blendet sie ein und liest erst bei Bedarf, none lädt sie beim Start komplett, "
+        "mlock hält sie fest im RAM. Bei Experten im RAM liest mmap sie erst während der ersten Antworten nach und verliert sie bei "
+        "Speicherdruck wieder, das bremst. Deshalb setzt das Programm dann none, wenn die Experten mit 4 GB Reserve in den freien RAM passen. "
+        "Gemessen mit Kolibri IQ4_XS und -ncmoe 32: mit none gleichmäßig 30 Tok/s, mit mmap je nach Speicherlage 24 bis 33 Tok/s.",
+        kind="choice", values=("", "auto", "none", "mmap", "mlock", "mmap+mlock", "dio"),
+        default="auto, bei Experten im RAM none (eine Funktion dieses Programms)", speed=2, memory=1,
+        speed_note="Bei MoE-Modellen mit Experten im RAM spürbar: Mit none bricht das Tempo nicht mehr ein. Sonst wirkt es vor allem auf die Ladezeit.",
+        memory_note="none belegt nur den RAM-Teil des Modells. Mit mmap bleibt oft die ganze Datei im RAM eingeblendet, auch was schon im VRAM liegt."),
     Opt("kv_unified", "-kvu", "Gemeinsamer KV-Puffer",
         "an: Alle Slots teilen sich den Kontext. aus: Jeder Slot bekommt einen festen Anteil.",
         "Legt fest, ob die Slots einen gemeinsamen Speicherbereich für den Kontext nutzen.",
