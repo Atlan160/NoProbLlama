@@ -1009,6 +1009,8 @@
   "Strata bereit   ·   {url}": "Strata ready   ·   {url}",
   "Strata beendet (Exit-Code {code}).": "Strata stopped (exit code {code}).",
   "Strata läuft und belegt VRAM, die Messungen wären verfälscht. Beende Strata vorher.": "Strata is running and uses VRAM, the measurements would be off. Stop Strata first.",
-  "Strata läuft noch und wird beim Schließen beendet.": "Strata is still running and will be stopped on close."
+  "Strata läuft noch und wird beim Schließen beendet.": "Strata is still running and will be stopped on close.",
+  "Laden · Prompt · Antwort s": "Load · prompt · answer s",
+  "Prompt wird {seconds} s lang eingelesen": "Reading the prompt for {seconds} s"
  }
 }

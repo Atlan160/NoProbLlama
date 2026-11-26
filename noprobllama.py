@@ -50,6 +50,7 @@ PROMPT_TEST_TOKENS = 8000  # Ungefähr der Prompt von OpenCode. Das Tempo hängt
 PROMPT_TEST_RESERVE = 256  # So viel Kontext bleibt beim Einlesen frei.
 PROMPT_TEST_MIN_TOKENS = 1000  # Darunter wäre der Wert nicht aussagekräftig.
 PROMPT_TEST_SECONDS = 10  # Länger wird nicht eingelesen. Bei überlaufendem VRAM bräuchte der ganze Prompt sonst über eine Minute pro Messpunkt.
+WARMUP_TOKENS = 300  # Kurzer Prompt vor den Messungen. Bei MoE-Modellen trifft er schon fast alle Experten.
 PROMPT_IDLE_TIMEOUT = 60  # So lange darf der Server nach dem Abbruch noch am Prompt rechnen, bevor die Antwort gemessen wird.
 SWEEP_ANSWER_SECONDS = 10  # Messzeit der Antwort in allen Tests, ab dem ersten Token. Danach wird abgeschnitten, das Tempo steht dann.
 DEVICE_CHECK_SECONDS = (30, 90)  # Zeitlimits für llama-server --list-devices, erst normal, dann großzügig.
@@ -839,37 +840,83 @@ def speedtest_result(timings, first_token, total, finish_reason):
     }
 
 
-def stream_chat(url, api_key, body, cancel, on_token=None, on_progress=None, time_limit=None):
+def _response_socket(response):
+    """Der Socket hinter einer urllib-Antwort, oder None, falls Python das anders aufbaut."""
+    try:
+        return response.fp.raw._sock
+    except AttributeError:
+        return None
+
+
+def stream_chat(url, api_key, body, cancel, on_token=None, on_progress=None, time_limit=None, cut_after=None, may_cut=None):
     """Liest eine gestreamte Antwort. Liefert (Zeiten, Sekunden bis Token 1, Gesamtdauer, Endegrund), bei Abbruch None.
 
     time_limit schneidet die Antwort so viele Sekunden nach Token 1 ab. Dafür muss body "timings_per_token" setzen,
     denn sonst meldet der Server seine Zeiten erst am Ende der Antwort.
+    cut_after schneidet so viele Sekunden nach dem Absenden ab, auch wenn gerade nichts ankommt. Der Server meldet den Fortschritt
+    beim Einlesen nur nach jedem Batch, bei langsamen Einstellungen also nur alle paar Sekunden. may_cut() sagt, ob schon genug
+    angekommen ist; sonst wird bis zur nächsten Meldung gewartet. Endegrund ist dann "prompt_time".
     """
     started = time.perf_counter()
     first_token, finish_reason, timings = None, "", {}
+    cut = threading.Event()
     with http_post_json(f"{url}/v1/chat/completions", body, api_key) as response:
-        for raw in response:
-            if cancel.is_set():
-                return None
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:") or line == "data: [DONE]":
-                continue
-            chunk = json.loads(line[5:])
-            timings = chunk.get("timings") or timings
-            if on_progress and chunk.get("prompt_progress") and on_progress(chunk["prompt_progress"]):
-                finish_reason = "prompt_time"
-                break  # on_progress hat genug gesehen. Das Schließen der Verbindung beendet die Rechnung im Server.
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta") or {}
-                piece = delta.get("content") or delta.get("reasoning_content")
-                if piece:
-                    first_token = first_token or time.perf_counter()
-                    if on_token:
-                        on_token(piece)
-                finish_reason = choice.get("finish_reason") or finish_reason
-            if time_limit and first_token and time.perf_counter() - first_token >= time_limit:
-                finish_reason = "time"
-                break  # Das Schließen der Verbindung beendet auch die Rechnung im Server.
+        sock = _response_socket(response) if cut_after else None
+        timer = None
+
+        def try_cut():
+            nonlocal timer
+            if may_cut and not may_cut():
+                timer = threading.Timer(0.25, try_cut)
+                timer.daemon = True
+                timer.start()
+                return
+            cut.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)  # Das Lesen unten endet damit sofort, der Server bricht beim nächsten Batch ab.
+            except OSError:
+                pass
+
+        if sock is not None:
+            timer = threading.Timer(cut_after, try_cut)
+            timer.daemon = True
+            timer.start()
+        try:
+            for raw in response:
+                if cancel.is_set():
+                    return None
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:") or line == "data: [DONE]":
+                    continue
+                try:
+                    chunk = json.loads(line[5:])
+                except ValueError:
+                    if cut.is_set():  # Eine beim Abschneiden halb gelesene Zeile.
+                        break
+                    raise
+                timings = chunk.get("timings") or timings
+                if on_progress and chunk.get("prompt_progress") and on_progress(chunk["prompt_progress"]):
+                    finish_reason = "prompt_time"
+                    break  # on_progress hat genug gesehen. Das Schließen der Verbindung beendet die Rechnung im Server.
+                for choice in chunk.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    piece = delta.get("content") or delta.get("reasoning_content")
+                    if piece:
+                        first_token = first_token or time.perf_counter()
+                        if on_token:
+                            on_token(piece)
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                if time_limit and first_token and time.perf_counter() - first_token >= time_limit:
+                    finish_reason = "time"
+                    break  # Das Schließen der Verbindung beendet auch die Rechnung im Server.
+        except (OSError, http.client.HTTPException):
+            if not cut.is_set():
+                raise
+        finally:
+            if timer:
+                timer.cancel()
+        if cut.is_set() and finish_reason not in ("stop", "length"):
+            finish_reason = "prompt_time"
     ended = time.perf_counter()
     return timings, (first_token or ended) - started, ended - started, finish_reason
 
@@ -986,11 +1033,13 @@ def wait_until_idle(url, api_key, timeout=PROMPT_IDLE_TIMEOUT):
     return False
 
 
-def run_prompt_test(url, model_id, api_key, target, on_progress, cancel, time_limit=PROMPT_TEST_SECONDS):
+def run_prompt_test(url, model_id, api_key, target, on_progress, cancel, time_limit=PROMPT_TEST_SECONDS, settle=True):
     """Lässt das Modell einen langen Prompt einlesen. Liefert die Messwerte, bei Abbruch None.
 
-    Nach time_limit Sekunden endet das Einlesen. Das Tempo stammt dann aus dem Fortschritt zwischen der ersten und der letzten Meldung,
-    so zählt das Anlaufen der Anfrage nicht mit. Ist der Prompt vorher fertig, gelten die genauen Zeiten des Servers."""
+    Nach time_limit Sekunden endet das Einlesen, auch zwischen zwei Fortschrittsmeldungen. Kam bis dahin keine Meldung mit
+    eingelesenen Tokens, wird bis zur ersten gewartet. Das Tempo stammt dann aus dem Fortschritt bis zur letzten Meldung.
+    Ist der Prompt vorher fertig, gelten die genauen Zeiten des Servers. settle wartet nach dem Abschneiden, bis der Server
+    den angefangenen Batch zu Ende gerechnet hat. Das braucht nur, wer den Server danach weiter nutzt."""
     def tokenize(text):
         try:
             with http_post_json(f"{url}/tokenize", {"content": text}, api_key, timeout=60) as response:
@@ -1017,16 +1066,26 @@ def run_prompt_test(url, model_id, api_key, target, on_progress, cancel, time_li
         on_progress(data)
         done = data.get("processed", 0) - data.get("cache", 0)
         marks.append((time.perf_counter(), done))
-        return bool(time_limit) and len(marks) >= 2 and marks[-1][1] > marks[0][1] and marks[-1][0] - started >= time_limit and done < data.get("total", 0)
+        # Kam die erste Meldung mit Tokens erst nach der Frist, endet das Einlesen hier.
+        return bool(time_limit) and done > 0 and marks[-1][0] - started >= time_limit and done < data.get("total", 0)
 
-    reply = stream_chat(url, api_key, body, cancel, on_progress=progress)
+    def may_cut():
+        return any(done > 0 for _, done in marks)
+
+    reply = stream_chat(url, api_key, body, cancel, on_progress=progress, cut_after=time_limit or None, may_cut=may_cut)
     if not reply:
         return None
     timings, _, total, finish = reply
     if finish == "prompt_time":
-        (first_time, first_done), (last_time, last_done) = marks[0], marks[-1]
-        wait_until_idle(url, api_key)
-        return {"tokens": last_done, "prompt_tps": (last_done - first_done) / (last_time - first_time), "total": total, "partial": True}
+        # Bezugspunkt: eine Meldung „0 eingelesen“, falls der Server eine schickt, sonst das Absenden der Anfrage.
+        base_time, base_done = marks[0] if marks[0][1] == 0 else (started, 0)
+        last_time, last_done = next(mark for mark in reversed(marks) if mark[1] > 0)
+        result = {"tokens": last_done, "prompt_tps": (last_done - base_done) / (last_time - base_time), "total": total, "partial": True}
+        if settle:
+            waited = time.perf_counter()
+            wait_until_idle(url, api_key)  # Der Server rechnet den angefangenen Batch noch zu Ende, das kann dauern.
+            result["wait"] = time.perf_counter() - waited
+        return result
     if not timings.get("prompt_n"):
         raise ValueError(tr("Der Server hat keine Messwerte geliefert."))
     return {"tokens": timings["prompt_n"], "prompt_tps": timings.get("prompt_per_second", 0), "total": total}
@@ -2870,6 +2929,14 @@ class App(tk.Tk):
         api_key = values["api_key"].strip()
         args = build_args(exe, model, {**values, "ctx_size": str(requested), "host": "127.0.0.1", "port": str(port)})
         point = {"requested": requested, "ctx": requested, "state": tr("Fehler")}
+        phases = point["phases"] = {}  # Sekunden je Abschnitt, damit sich sehen lässt, wohin die Zeit eines Messpunkts geht.
+        mark = [time.perf_counter()]
+
+        def lap(name):
+            now = time.perf_counter()
+            phases[name] = round(phases.get(name, 0) + now - mark[0], 1)
+            mark[0] = now
+
         tail = deque(maxlen=12)
         try:
             proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -2894,20 +2961,19 @@ class App(tk.Tk):
                 point["ctx"] = json.loads(body)["default_generation_settings"]["n_ctx"]
             except (ValueError, KeyError, TypeError):
                 pass
-            target = min(PROMPT_TEST_TOKENS, point["ctx"] - PROMPT_TEST_RESERVE)
-            if target >= PROMPT_TEST_MIN_TOKENS:
-                announce(tr("Prompt wird eingelesen"))
-                prompt = run_prompt_test(url, "sweep", api_key, target, lambda progress: None, cancel)
-                if prompt is None:
-                    return point
-                point["prompt_tps"] = round(prompt["prompt_tps"], 1)
-                point["prompt_tokens"] = prompt["tokens"]
-            point["vram"] = vram_used_mib()
+            # Aufwärmen: Ausgelagerte Gewichte lädt Windows erst bei der ersten Benutzung aus der Datei. Ohne diese kurze Runde
+            # bezahlte die Antwortmessung das mit, bei Inkling etwa 14 % weniger Tok/s. Die Zeit zählt zum Laden.
+            if run_prompt_test(url, "sweep", api_key, WARMUP_TOKENS, lambda progress: None, cancel, time_limit=None) is None:
+                return point
+            lap("load")
+            # Der Prompt kommt zuletzt: Nach dem Abschneiden rechnet der Server den angefangenen Batch noch zu Ende.
+            # Hier wird er danach ohnehin beendet, so muss niemand darauf warten.
             announce(tr("Antwort wird {sweep_answer_seconds} s lang gemessen", sweep_answer_seconds=SWEEP_ANSWER_SECONDS))
             answer = run_speedtest(url, "sweep", api_key, lambda piece: None, cancel, SWEEP_ANSWER_SECONDS)
             if answer is None:
                 return point
-            point.update(tps=round(answer["tps"], 1), tokens=answer["tokens"], state="OK")
+            lap("answer")
+            point.update(tps=round(answer["tps"], 1), tokens=answer["tokens"])
             if answer["draft_n"]:
                 point["draft"] = round(100 * answer["draft_accepted"] / answer["draft_n"])
             if repeat:
@@ -2915,12 +2981,27 @@ class App(tk.Tk):
                 copied = run_repeat_test(url, "sweep", api_key, min(REPEAT_TEST_TOKENS, (point["ctx"] - PROMPT_TEST_RESERVE) // 2), cancel, SWEEP_ANSWER_SECONDS)
                 if copied is None:
                     return point
+                lap("repeat")
                 point["repeat_tps"] = round(copied["tps"], 1)
                 if copied["draft_n"]:
                     point["repeat_draft"] = round(100 * copied["draft_accepted"] / copied["draft_n"])
+            target = min(PROMPT_TEST_TOKENS, point["ctx"] - PROMPT_TEST_RESERVE)
+            if target >= PROMPT_TEST_MIN_TOKENS:
+                announce(tr("Prompt wird {seconds} s lang eingelesen", seconds=PROMPT_TEST_SECONDS))
+                prompt = run_prompt_test(url, "sweep", api_key, target, lambda progress: None, cancel, settle=False)
+                if prompt is None:
+                    return point
+                point["prompt_tps"] = round(prompt["prompt_tps"], 1)
+                point["prompt_tokens"] = prompt["tokens"]
+                lap("prompt")
+            point["vram"] = vram_used_mib()  # Nach dem Prompt, dann ist auch sein Teil des KV-Caches belegt.
+            point["state"] = "OK"
         except (OSError, ValueError, http.client.HTTPException) as err:
             point["error"] = str(err)[:300]
         finally:
+            if not phases:
+                lap("load")  # Gescheitert oder abgebrochen beim Laden: Auch diese Zeit soll sichtbar sein.
+            mark[0] = time.perf_counter()  # Was nach einem Abbruch oder Fehler mitten im Messen übrig ist, zählt nicht als Abschnitt.
             if proc.poll() is None:
                 proc.terminate()
             try:
@@ -2929,6 +3010,7 @@ class App(tk.Tk):
                 proc.kill()
             self.sweep_proc = None
             time.sleep(SWEEP_SETTLE_SECONDS)  # Bis der VRAM wirklich frei ist, damit der nächste Punkt nicht darunter leidet.
+            lap("stop")
         return point
 
     def _on_sweep_phase(self, index, context, phase):

@@ -179,6 +179,19 @@ def with_current(values, current):
     return list(values) + ([current] if current and current not in values else [])
 
 
+def phase_text(phases):
+    """Sekunden je Abschnitt eines Messpunkts als „41 · 10 · 11+10“: Laden, Prompt, Antwort (+ wiederholter Text).
+    Beenden und Warten auf freien VRAM stehen nicht dabei, sie kosten immer etwa gleich viel."""
+    if not phases:
+        return ""
+    def part(main, extra=None):
+        if main not in phases:
+            return "–"
+        text = str(round(phases[main]))
+        return text + (f"+{round(phases[extra])}" if extra and phases.get(extra, 0) >= 0.5 else "")
+    return " · ".join((part("load"), part("prompt"), part("answer", "repeat")))
+
+
 def repeat_lines(target):
     """Immer derselbe Code. Abschreiben zeigt, was Spekulation bei wiederholtem Text bringt."""
     return "\n".join(f"def funktion_{number}(wert):\n    return wert * {number} + {number % 7}\n" for number in range(max(target, 400) // 22))
@@ -404,7 +417,8 @@ class OptimizeWindow(tk.Toplevel):
         page.rowconfigure(0, weight=1)
         self.plot = ttk.Frame(page)
         self.plot.grid(row=0, column=0, sticky="nsew")
-        columns = {"value": (tr("Wert"), 160), "prompt_tps": (tr("Prompt Tok/s"), 84), "tps": ("Tok/s", 52), "repeat_tps": (tr("Wiederholt"), 72), "vram": (tr("VRAM MiB"), 66), "state": (tr("Status"), 54)}
+        columns = {"value": (tr("Wert"), 160), "prompt_tps": (tr("Prompt Tok/s"), 84), "tps": ("Tok/s", 52), "repeat_tps": (tr("Wiederholt"), 72), "vram": (tr("VRAM MiB"), 66),
+                   "phases": (tr("Laden · Prompt · Antwort s"), 168), "state": (tr("Status"), 54)}
         table = ttk.Frame(page)
         table.grid(row=0, column=1, sticky="ns", padx=(8, 0))
         table.rowconfigure(1, weight=1)
@@ -600,7 +614,7 @@ class OptimizeWindow(tk.Toplevel):
             star = "★ " if point is best else ""
             self.table.insert("", "end", iid=str(index), tags=tags, values=(
                 star + str(point.get("label", point.get("value", ""))), point.get("prompt_tps", ""), point.get("tps", ""), point.get("repeat_tps", ""),
-                point.get("vram") or "", point.get("state", "")))
+                point.get("vram") or "", phase_text(point.get("phases")), point.get("state", "")))
         selected = next((index for index, point in enumerate(step["points"]) if str(point.get("value")) == str(step["selected"])), None)
         if selected is not None:
             self.table.selection_set(str(selected))
