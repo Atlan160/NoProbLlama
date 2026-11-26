@@ -50,6 +50,8 @@ PROMPT_TEST_TOKENS = 8000  # Ungefähr der Prompt von OpenCode. Das Tempo hängt
 PROMPT_TEST_RESERVE = 256  # So viel Kontext bleibt beim Einlesen frei.
 PROMPT_TEST_MIN_TOKENS = 1000  # Darunter wäre der Wert nicht aussagekräftig.
 PROMPT_TEST_SECONDS = 10  # Länger wird nicht eingelesen. Bei überlaufendem VRAM bräuchte der ganze Prompt sonst über eine Minute pro Messpunkt.
+PROMPT_CUT_MIN_TOKENS = 256  # So viele Tokens müssen eingelesen sein, bevor der Prompt-Test abschneiden darf.
+PROMPT_START_MARK_SECONDS = 2  # Eine Fortschrittsmeldung so kurz nach dem Absenden ist die Startmeldung des Servers.
 WARMUP_TOKENS = 300  # Kurzer Prompt vor den Messungen. Bei MoE-Modellen trifft er schon fast alle Experten.
 PROMPT_IDLE_TIMEOUT = 60  # So lange darf der Server nach dem Abbruch noch am Prompt rechnen, bevor die Antwort gemessen wird.
 SWEEP_ANSWER_SECONDS = 10  # Messzeit der Antwort in allen Tests, ab dem ersten Token. Danach wird abgeschnitten, das Tempo steht dann.
@@ -1066,21 +1068,28 @@ def run_prompt_test(url, model_id, api_key, target, on_progress, cancel, time_li
         on_progress(data)
         done = data.get("processed", 0) - data.get("cache", 0)
         marks.append((time.perf_counter(), done))
-        # Kam die erste Meldung mit Tokens erst nach der Frist, endet das Einlesen hier.
-        return bool(time_limit) and done > 0 and marks[-1][0] - started >= time_limit and done < data.get("total", 0)
+        # Kam die erste brauchbare Meldung erst nach der Frist, endet das Einlesen hier.
+        return bool(time_limit) and measured() is not None and marks[-1][0] - started >= time_limit and done < data.get("total", 0)
 
-    def may_cut():
-        return any(done > 0 for _, done in marks)
+    def base():
+        """Bezugspunkt der Messung. llama-server meldet sich sofort mit einer ersten Meldung, sobald er die Anfrage annimmt.
+        Sie kann schon ein paar Tokens aus dem Cache der vorigen Anfrage zählen und gehört nicht zur Messung."""
+        if marks and marks[0][0] - started < PROMPT_START_MARK_SECONDS:
+            return marks[0]
+        return started, 0
 
-    reply = stream_chat(url, api_key, body, cancel, on_progress=progress, cut_after=time_limit or None, may_cut=may_cut)
+    def measured():
+        """Die letzte Meldung, die genug eingelesene Tokens seit dem Bezugspunkt zählt, sonst None."""
+        base_time, base_done = base()
+        return next((mark for mark in reversed(marks) if mark[0] > base_time and mark[1] - base_done >= PROMPT_CUT_MIN_TOKENS), None)
+
+    reply = stream_chat(url, api_key, body, cancel, on_progress=progress, cut_after=time_limit or None, may_cut=lambda: measured() is not None)
     if not reply:
         return None
     timings, _, total, finish = reply
     if finish == "prompt_time":
-        # Bezugspunkt: eine Meldung „0 eingelesen“, falls der Server eine schickt, sonst das Absenden der Anfrage.
-        base_time, base_done = marks[0] if marks[0][1] == 0 else (started, 0)
-        last_time, last_done = next(mark for mark in reversed(marks) if mark[1] > 0)
-        result = {"tokens": last_done, "prompt_tps": (last_done - base_done) / (last_time - base_time), "total": total, "partial": True}
+        (base_time, base_done), (last_time, last_done) = base(), measured()
+        result = {"tokens": last_done - base_done, "prompt_tps": (last_done - base_done) / (last_time - base_time), "total": total, "partial": True}
         if settle:
             waited = time.perf_counter()
             wait_until_idle(url, api_key)  # Der Server rechnet den angefangenen Batch noch zu Ende, das kann dauern.
