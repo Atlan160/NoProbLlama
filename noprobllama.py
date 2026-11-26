@@ -1004,6 +1004,29 @@ def free_port():
         return sock.getsockname()[1]
 
 
+VRAM_OVERHEAD_MIB = 400  # Was CUDA selbst belegt und im Log nicht als Puffer erscheint. Gemessen 157 bis 342 MiB.
+MEASURE_VERBOSITY = 4  # Erst ab dieser Log-Stufe nennt llama-server die Größe seiner Puffer.
+BUFFER_LINE = re.compile(r"(?:CUDA|ROCm|Vulkan|SYCL)\d+\s+(.+?) buffer size\s*=\s*([\d.]+) MiB")
+ALLOC_FAILED = re.compile(r"allocating ([\d.]+) MiB on device \d+: \w+ failed")
+
+
+def gpu_need_mib(buffers, moe_cache=0):
+    """VRAM, den llama-server laut Log anlegt: (Art, MiB) je Pufferzeile eines Geräts, in der Reihenfolge des Logs.
+    Jedes Modell (Hauptmodell, Draft) beginnt mit seinen Gewichten. Der Rechenpuffer wird manchmal zweimal reserviert, dann zählt der größte.
+    Den Experten-Cache nennt das Log nicht, er kommt aus der Einstellung dazu."""
+    total, compute, previous = 0.0, 0.0, None
+    for kind, mib in buffers:
+        if kind == "model" and previous not in (None, "model"):
+            total += compute
+            compute = 0.0
+        if kind == "compute":
+            compute = max(compute, mib)
+        else:
+            total += mib
+        previous = kind
+    return total + compute + moe_cache
+
+
 def vram_used_mib():
     """Belegter VRAM laut nvidia-smi, oder None ohne NVIDIA-Karte."""
     try:
@@ -3015,8 +3038,25 @@ class App(tk.Tk):
         url = f"http://127.0.0.1:{port}"
         api_key = values["api_key"].strip()
         load_mode = resolve_load_mode(values.get("load_mode", ""), self.model_info, values, free_ram_mib())
-        args = build_args(exe, model, {**values, "ctx_size": str(requested), "host": "127.0.0.1", "port": str(port), "load_mode": load_mode})
+        verbosity = values.get("verbosity", "").strip()
+        verbosity = verbosity if verbosity.isdigit() and int(verbosity) >= MEASURE_VERBOSITY else str(MEASURE_VERBOSITY)
+        args = build_args(exe, model, {**values, "ctx_size": str(requested), "host": "127.0.0.1", "port": str(port), "load_mode": load_mode,
+                                       "verbosity": verbosity})
         point = {"requested": requested, "ctx": requested, "state": tr("Fehler")}
+        # Frei vor dem Start: Daran misst sich, ob alles, was der Server anlegt, in den VRAM passt.
+        used = vram_used_mib()
+        total = getattr(self, "vram_total", None)
+        free_before = total - used if total and used is not None else self.vram_free
+        buffers, failed = [], []
+
+        def read_output():
+            for line in proc.stdout:
+                tail.append(line.rstrip())
+                found = BUFFER_LINE.search(line)
+                if found:
+                    buffers.append((found.group(1), float(found.group(2))))
+                elif ALLOC_FAILED.search(line):
+                    failed.append(float(ALLOC_FAILED.search(line).group(1)))
         phases = point["phases"] = {}  # Sekunden je Abschnitt, damit sich sehen lässt, wohin die Zeit eines Messpunkts geht.
         mark = [time.perf_counter()]
 
@@ -3033,7 +3073,7 @@ class App(tk.Tk):
             point["error"] = str(err)
             return point
         self.sweep_proc = proc
-        threading.Thread(target=lambda: [tail.append(line.rstrip()) for line in proc.stdout], daemon=True).start()
+        threading.Thread(target=read_output, daemon=True).start()
         try:
             announce(tr("Modell wird geladen"))
             started = time.perf_counter()
@@ -3042,8 +3082,19 @@ class App(tk.Tk):
                     return point
                 if proc.poll() is not None or time.perf_counter() - started > SWEEP_LOAD_TIMEOUT:
                     point["error"] = next((l for l in reversed(tail) if " E " in l or "error" in l.lower()), tr("Der Server ist nicht gestartet."))[:300]
+                    if failed:  # Meist der Rechenpuffer, der mit Micro-Batch und Kontext wächst.
+                        point["error"] = tr("Zu wenig VRAM: llama.cpp wollte {mib} MiB auf einmal anlegen.", mib=format_mib(max(failed)))
+                        point["vram_failed"] = round(max(failed))
                     return point
                 time.sleep(0.3)
+            cache = values.get("moe_cache", "").strip()
+            need = gpu_need_mib(buffers, int(cache) if cache.isdigit() else 0)
+            if buffers:
+                point["vram_need"] = round(need + VRAM_OVERHEAD_MIB)
+            if buffers and free_before:
+                point["vram_free"] = free_before
+                # Windows legt den Rest still in den RAM, ohne Fehler. Das bremst stark, deshalb zählt der Punkt nicht als Ergebnis.
+                point["overflow"] = point["vram_need"] > free_before
             _, body = http_get(f"{url}/props", api_key, timeout=10)
             try:
                 point["ctx"] = json.loads(body)["default_generation_settings"]["n_ctx"]
@@ -3083,7 +3134,7 @@ class App(tk.Tk):
                 point["prompt_tokens"] = prompt["tokens"]
                 lap("prompt")
             point["vram"] = vram_used_mib()  # Nach dem Prompt, dann ist auch sein Teil des KV-Caches belegt.
-            point["state"] = "OK"
+            point["state"] = tr("VRAM übergelaufen") if point.get("overflow") else "OK"
         except (OSError, ValueError, http.client.HTTPException) as err:
             point["error"] = str(err)[:300]
         finally:

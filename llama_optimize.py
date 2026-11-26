@@ -30,6 +30,9 @@ MOE_CACHE_STEP = 256
 OVERFLOW_PROMPT_SHARE = 0.5  # Ein übergelaufener Server liest den Prompt oft 20-mal langsamer ein.
 CPU_MOE = "cmoe"  # Messpunkt mit allen Experten im RAM, „cmoe+7000“ zusätzlich mit 7000 MiB Experten-Cache.
 UB_VALUES = ("256", "512", "1024", "2048", "4096")
+UB_MIN = 32  # Läuft schon 256 über, halbiert der Schritt bis hierhin.
+VRAM_MARGIN_MIB = 128  # Reserve beim Hochrechnen mit den Puffergrößen aus dem Log. Was CUDA selbst braucht, steckt schon im Bedarf.
+MOE_CACHE_EXACT_MARGIN_MIB = 384
 KV_VALUES = ("f16", "q8_0", "q4_0")
 SPEC_VALUES = ("none", "ngram-simple", "ngram-mod")
 SPEC_MTP_VALUES = ("draft-mtp", "draft-mtp,ngram-mod")
@@ -40,14 +43,16 @@ LIST_SELECTED = "#d9d8d3"
 SIDE_WIDTH = 280
 WINDOW_WIDTH = 1540
 WINDOW_HEIGHT = 860
-RANGE_POINTS = 7
+RANGE_POINTS = 7  # Vorgabe für die Zahl der Messpunkte beim Kontext. Einstellbar von RANGE_POINTS_MIN bis RANGE_POINTS_MAX.
+RANGE_POINTS_MIN = 2
+RANGE_POINTS_MAX = 15
 RANGE_MIN_STEP = 1.05
 MIN_CONTEXT = 1024
 FULL_PROMPT_CONTEXT = 8448  # Ab hier passt der ganze Einlese-Prompt. Darunter wird er kürzer und das gemessene Tempo weniger vergleichbar.
 
 TEXTS = {
     "context": (tr("Kontextgröße"), "-c", tr("Misst das Tempo bei verschiedenen Kontextgrößen. Wähle danach die Größe, die du nutzen möchtest.")),
-    "range": (tr("Kontextgröße"), "-c", tr("Wähle den Bereich, in dem gemessen werden soll. Dazwischen verteilt das Programm 7 Messpunkte.")),
+    "range": (tr("Kontextgröße"), "-c", tr("Wähle den Bereich, in dem gemessen werden soll, und wie viele Messpunkte das Programm darin verteilt.")),
     "ncmoe": (tr("MoE-Experten"), "-ncmoe", tr("Rechnet aus einer ersten Messung aus, wie viele Experten höchstens in den VRAM passen, und misst dort. "
                                                "Passt das Modell nicht ganz in den VRAM, wird auch getestet, alle Experten in den RAM zu legen, mit und ohne "
                                                "Experten-Cache. Der beste Wert wird automatisch gewählt.")),
@@ -78,7 +83,9 @@ CHOICE_STEPS = ("context", "ctk", "ctv", "result")
 
 
 def ok_points(points):
-    return [point for point in points if point.get("state") == "OK" and point.get("tps")]
+    """Erfolgreich gemessene Punkte. Liefen alle in den VRAM-Überlauf, gelten diese, damit es überhaupt eine Wahl gibt."""
+    good = [point for point in points if point.get("state") == "OK" and point.get("tps")]
+    return good or [point for point in points if point.get("overflow") and point.get("tps")]
 
 
 def recommend_context(points):
@@ -165,12 +172,22 @@ def moe_layer_sizes(info):
     return [by_layer.get(layer, by_layer.get(str(layer), average)) for layer in llama_loop.offload_order(info)]
 
 
-def moe_fit_count(count, vram, sizes, total):
+def vram_room(point, total):
+    """(belegt, Grenze) eines Punkts zum Hochrechnen, oder None, wenn er dafür nicht taugt.
+    Mit den Puffergrößen aus dem Log genau: Bedarf gegen den freien VRAM vor dem Start. Sonst nvidia-smi gegen die Kartengröße,
+    dann aber nur, wenn die Karte nicht voll ist, denn ein übergelaufener Server sieht dort genauso aus."""
+    if point.get("vram_need") and point.get("vram_free"):
+        return None if point.get("overflow") else (point["vram_need"], point["vram_free"] - VRAM_MARGIN_MIB)
+    if point.get("vram") and total and point["vram"] < total - MOE_FULL_MIB:
+        return point["vram"], total - MOE_FIT_MARGIN_MIB
+    return None
+
+
+def moe_fit_count(count, used, limit, sizes):
     """Kleinste Zahl Expertenschichten im RAM, bei der alles in den VRAM passt. Hochgerechnet aus einem gemessenen Punkt:
-    count Schichten im RAM belegten vram MiB. Jede Schicht, die auf die GPU wandert, kommt mit ihrer Größe dazu."""
-    limit = total - MOE_FIT_MARGIN_MIB
+    count Schichten im RAM belegten used MiB. Jede Schicht, die auf die GPU wandert, kommt mit ihrer Größe dazu."""
     for candidate in range(len(sizes) + 1):
-        if vram + sum(sizes[candidate:count]) - sum(sizes[count:candidate]) <= limit:
+        if used + sum(sizes[candidate:count]) - sum(sizes[count:candidate]) <= limit:
             return candidate
     return len(sizes)
 
@@ -183,6 +200,8 @@ def mark_overflow(points, total):
     measured = ok_points(points)
     top_prompt = max((point.get("prompt_tps") or 0 for point in measured), default=0)
     for point in measured:
+        if point.get("vram_need"):  # Mit Puffergrößen aus dem Log ist schon beim Messen entschieden, ob er überläuft.
+            continue
         full = (point.get("vram") or 0) >= total - MOE_FULL_MIB
         if full and top_prompt and (point.get("prompt_tps") or 0) < top_prompt * OVERFLOW_PROMPT_SHARE:
             point["state"] = tr("VRAM übergelaufen")
@@ -205,15 +224,17 @@ def moe_next(points, layers, sizes, total, cache_ok):
     if room <= 0:
         return []
     measured = ok_points(points)
-    if not total or (measured and not any(point.get("vram") for point in measured)):  # Ohne VRAM-Werte (keine NVIDIA-Karte) wie bisher.
+    exact = any(point.get("vram_need") and point.get("vram_free") for point in points)
+    if not (exact or total) or (measured and not any(point.get("vram") or point.get("vram_need") for point in measured)):
+        # Ohne VRAM-Werte (etwa ohne NVIDIA-Karte und ohne Puffergrößen im Log) wie bisher.
         return [str(value) for value in moe_more([point for point in points if str(point["value"]).isdigit()], layers)][:room]
-    numbers = [point for point in measured if str(point["value"]).isdigit()]
-    safe = [point for point in numbers if point.get("vram") and point["vram"] < total - MOE_FULL_MIB]
+    numbers = [point for point in points if str(point["value"]).isdigit() and point.get("tps") and not point.get("overflow")]
+    safe = [point for point in numbers if vram_room(point, total)]
     wanted = []
     fit = None
     if safe:
         base = min(safe, key=lambda point: int(point["value"]))  # Am nächsten an der Grenze, also am genauesten.
-        fit = moe_fit_count(int(base["value"]), base["vram"], sizes, total)
+        fit = moe_fit_count(int(base["value"]), *vram_room(base, total), sizes)
         wanted += [fit, min(layers, fit + MOE_STEP)]
         ordered = sorted(int(point["value"]) for point in numbers)
         best = int(max(numbers, key=lambda point: point["tps"])["value"])
@@ -225,9 +246,13 @@ def moe_next(points, layers, sizes, total, cache_ok):
         highest = max((int(point["value"]) for point in points if str(point["value"]).isdigit()), default=-MOE_SAFE_STEP)
         if highest < layers:
             wanted.append(min(layers, highest + MOE_SAFE_STEP))
-    cpu = next((point for point in measured if str(point["value"]) == CPU_MOE), None)
-    if cache_ok and cpu and cpu.get("vram") and fit != 0:
-        cache = (total - cpu["vram"] - MOE_CACHE_MARGIN_MIB) // MOE_CACHE_STEP * MOE_CACHE_STEP
+    cpu = next((point for point in points if str(point["value"]) == CPU_MOE and point.get("tps")), None)
+    room_cpu = vram_room(cpu, total) if cpu else None
+    if cache_ok and room_cpu and fit != 0:
+        used, limit = room_cpu
+        # Aus dem Log genau: kleine Reserve. Mit nvidia-smi bleibt es bei 1 GB Abstand zur Kartengröße wie bisher.
+        margin = MOE_CACHE_EXACT_MARGIN_MIB if cpu.get("vram_need") else MOE_CACHE_MARGIN_MIB - MOE_FIT_MARGIN_MIB
+        cache = int(limit - used - margin) // MOE_CACHE_STEP * MOE_CACHE_STEP
         for point in points:  # Lief ein Cache über, kommt ein kleinerer dran.
             if point.get("overflow") and moe_cache_of(point["value"]):
                 cache = min(cache, int(moe_cache_of(point["value"]) * 0.75) // MOE_CACHE_STEP * MOE_CACHE_STEP)
@@ -235,6 +260,18 @@ def moe_next(points, layers, sizes, total, cache_ok):
             wanted.append(f"{CPU_MOE}+{cache}")
     fresh = [value for value in dict.fromkeys(str(value) for value in wanted) if value not in tried]
     return fresh[:room]
+
+
+def ub_more(points):
+    """Lief schon der kleinste Micro-Batch über oder scheiterte er, kommt die Hälfte dran, bis hinunter zu UB_MIN.
+    Bei manchen Modellen wächst der Rechenpuffer mit Micro-Batch mal Kontext, etwa bei Inkling 2 auf 56 GB mit 1024 und 256K."""
+    tried = sorted(int(point["value"]) for point in points if str(point["value"]).isdigit())
+    if not tried or tried[0] <= UB_MIN:
+        return []
+    smallest = next(point for point in points if str(point["value"]) == str(tried[0]))
+    if smallest.get("overflow") or not smallest.get("tps"):
+        return [str(tried[0] // 2)]
+    return []
 
 
 def moe_more(points, layers):
@@ -275,10 +312,11 @@ def read_range(low_text, high_text, trained):
     return low, high, note
 
 
-def range_contexts(low, high, limit=None):
+def range_contexts(low, high, limit=None, count=RANGE_POINTS):
     """Verteilt die Messpunkte gleichmäßig auf der logarithmischen Achse. Die geschätzte VRAM-Grenze wird einer davon, denn dort knickt das Tempo meist ab."""
-    ratio = (high / low) ** (1 / (RANGE_POINTS - 1))
-    inner = [round(low * ratio ** number / 1024) * 1024 for number in range(1, RANGE_POINTS - 1)]
+    count = max(RANGE_POINTS_MIN, int(count))
+    ratio = (high / low) ** (1 / (count - 1))
+    inner = [round(low * ratio ** number / 1024) * 1024 for number in range(1, count - 1)]
     inner = [value for value in inner if low < value < high]
     if limit and low < limit < high:
         if inner:
@@ -500,6 +538,16 @@ class OptimizeWindow(tk.Toplevel):
             ttk.Entry(row, textvariable=var, width=12, font=("Segoe UI", 11)).pack(side="left", padx=(0, 16))
             var.trace_add("write", lambda *_: self._update_range())
         ttk.Label(row, text=tr("zum Beispiel 16k, 32768 oder 260k"), style="Hint.TLabel").pack(side="left")
+        count_row = ttk.Frame(page)
+        count_row.pack(anchor="w", pady=(8, 0))
+        ttk.Label(count_row, text=tr("Anzahl Messpunkte")).pack(side="left", padx=(0, 6))
+        saved = str(self.app.config_data.get("optimize_points", RANGE_POINTS))
+        self.range_count_var = tk.StringVar(value=saved if saved.isdigit() else str(RANGE_POINTS))
+        ttk.Spinbox(count_row, from_=RANGE_POINTS_MIN, to=RANGE_POINTS_MAX, textvariable=self.range_count_var, width=5,
+                    font=("Segoe UI", 11)).pack(side="left", padx=(0, 16))
+        self.range_count_var.trace_add("write", lambda *_: self._update_range())
+        ttk.Label(count_row, text=tr("mehr Punkte zeigen genauer, wo das Tempo einbricht, kosten aber je etwa eine Minute"),
+                  style="Hint.TLabel").pack(side="left")
         self.range_points_var = tk.StringVar()
         ttk.Label(page, textvariable=self.range_points_var, justify="left").pack(anchor="w", pady=(12, 0))
         self.range_note_var = tk.StringVar()
@@ -518,13 +566,17 @@ class OptimizeWindow(tk.Toplevel):
         _low, _high, limit, trained = self.range_default
         try:
             low, high, note = read_range(self.range_low_var.get(), self.range_high_var.get(), trained)
+            count = self.range_count_var.get().strip()
+            if not count.isdigit() or not RANGE_POINTS_MIN <= int(count) <= RANGE_POINTS_MAX:
+                raise ValueError(tr("Die Zahl der Messpunkte muss zwischen {low} und {high} liegen.", low=RANGE_POINTS_MIN, high=RANGE_POINTS_MAX))
         except ValueError as err:
             self.range_points_var.set("")
             self.range_note_var.set(str(err))
             self.range_note.configure(foreground="#b3261e")
             self.start_button.configure(state="disabled")
             return None
-        points = range_contexts(low, high, limit)
+        self.range_count = int(count)
+        points = range_contexts(low, high, limit, self.range_count)
         self.range_points_var.set(tr("Messpunkte: ") + ", ".join(llama_plot.compact_tokens(value) for value in points))
         notes = [note] if note else []
         if limit and low < limit < high:
@@ -545,6 +597,7 @@ class OptimizeWindow(tk.Toplevel):
         chosen = self._update_range()
         if chosen:
             self.range = chosen
+            self.app.config_data["optimize_points"] = self.range_count  # Gilt beim nächsten Mal als Vorgabe.
             self._begin(self.steps[0])
 
     def _build_measure_page(self):
@@ -861,7 +914,7 @@ class OptimizeWindow(tk.Toplevel):
     def _plan(self, step):
         key = step["key"]
         if key == "context":
-            return range_contexts(*self.range, self.app.optimize_limit(self.current))
+            return range_contexts(*self.range, self.app.optimize_limit(self.current), getattr(self, "range_count", RANGE_POINTS))
         if key == "ncmoe":
             # Die Messreihe richtet sich nach Modell, Kontext und freiem VRAM, nicht nach dem bisherigen Wert. Der lag oft schon im Überlauf.
             layers = self.info["expert_layers"]
@@ -1011,6 +1064,10 @@ class OptimizeWindow(tk.Toplevel):
         self.bar.configure(value=at)
         if point.get("error"):
             self.app._log_app(tr("Optimieren, {flag} {value}: {error}", flag=step['flag'], value=point['value'], error=point['error']))
+        elif point.get("overflow") and point.get("vram_need"):
+            self.app._log_app(tr("Optimieren, {flag} {value}: braucht etwa {need} MiB VRAM, frei sind {free}. Der Rest liegt im RAM und bremst.",
+                                 flag=step['flag'], value=point.get('label', point['value']), need=llama_plot.format_number(point['vram_need'], 0),
+                                 free=llama_plot.format_number(point['vram_free'], 0)))
         self._persist(step)
         if self.shown is step:
             self._fill_table(step)
@@ -1068,6 +1125,12 @@ class OptimizeWindow(tk.Toplevel):
             self._update_nav()
             return
         key = step["key"]
+        if key == "ub":
+            mark_overflow(step["points"], self.app.optimize_vram_total())
+            more = ub_more(step["points"])
+            if more:  # Schon der kleinste lief über: kleinere Micro-Batches.
+                self._measure(step, more)
+                return
         if key == "ncmoe":
             more = self._moe_more(step)
             if more:  # Nach dem ersten Punkt steht die Grenze fest, danach folgen -cmoe und der Cache.
@@ -1123,7 +1186,7 @@ class OptimizeWindow(tk.Toplevel):
         point = step["points"][int(picked[0])]
         if str(point.get("value")) == str(step["selected"]):
             return
-        if self.running or point.get("state") != "OK":  # Während einer Messung stehen die Einstellungen der nächsten Punkte schon fest.
+        if self.running or (point.get("state") != "OK" and not point.get("overflow")):  # Während einer Messung stehen die Einstellungen der nächsten Punkte schon fest.
             self._fill_table(step)
             return
         step["selected"] = point["value"]

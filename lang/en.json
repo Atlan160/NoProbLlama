@@ -337,7 +337,7 @@
   "Wie genau der Kontext gespeichert wird, Teil V. Wirkt stärker auf die Antworten als Teil K.": "How precisely the context is stored, part V. Affects the answers more than part K.",
   "Kontextgröße": "Context size",
   "Misst das Tempo bei verschiedenen Kontextgrößen. Wähle danach die Größe, die du nutzen möchtest.": "Measures the speed at different context sizes. Then choose the size you want to use.",
-  "Wähle den Bereich, in dem gemessen werden soll. Dazwischen verteilt das Programm 7 Messpunkte.": "Choose the range to measure. The program places 7 measuring points in it.",
+  "Wähle den Bereich, in dem gemessen werden soll, und wie viele Messpunkte das Programm darin verteilt.": "Choose the range to measure and how many measuring points the program places in it.",
   "MoE-Experten": "MoE experts",
   "Rechnet aus einer ersten Messung aus, wie viele Experten höchstens in den VRAM passen, und misst dort. Passt das Modell nicht ganz in den VRAM, wird auch getestet, alle Experten in den RAM zu legen, mit und ohne Experten-Cache. Der beste Wert wird automatisch gewählt.": "Uses a first measurement to calculate how many experts fit into VRAM at most, and measures there. If the model does not fit completely into VRAM, putting all experts into RAM is tested as well, with and without the expert cache. The best value is chosen automatically.",
   "Sucht das schnellste Einlesen, ohne dass das Antworttempo leidet. Passt ein MoE-Modell nicht ganz in den VRAM, liegen dabei alle Experten im RAM, damit nichts überläuft. Der beste Wert wird automatisch gewählt.": "Looks for the fastest prompt reading without hurting the answer speed. If a MoE model does not fit completely into VRAM, all experts stay in RAM meanwhile so that nothing overflows. The best value is chosen automatically.",
@@ -1019,6 +1019,11 @@
   "VRAM übergelaufen": "VRAM overflowed",
   "alle, Cache {mib} MiB": "all, cache {mib} MiB",
   "alle": "all",
-  "Modell optimieren: {draft} ist von Anfang an aktiv, damit sein VRAM in allen Messungen steckt.": "Optimize model: {draft} is active from the start, so that its VRAM is included in all measurements."
+  "Modell optimieren: {draft} ist von Anfang an aktiv, damit sein VRAM in allen Messungen steckt.": "Optimize model: {draft} is active from the start, so that its VRAM is included in all measurements.",
+  "Anzahl Messpunkte": "Number of points",
+  "mehr Punkte zeigen genauer, wo das Tempo einbricht, kosten aber je etwa eine Minute": "more points show more precisely where the speed drops, but each costs about a minute",
+  "Die Zahl der Messpunkte muss zwischen {low} und {high} liegen.": "The number of points must be between {low} and {high}.",
+  "Zu wenig VRAM: llama.cpp wollte {mib} MiB auf einmal anlegen.": "Not enough VRAM: llama.cpp tried to allocate {mib} MiB at once.",
+  "Optimieren, {flag} {value}: braucht etwa {need} MiB VRAM, frei sind {free}. Der Rest liegt im RAM und bremst.": "Optimize, {flag} {value}: needs about {need} MiB VRAM, {free} are free. The rest sits in RAM and slows things down."
  }
 }
