@@ -9,6 +9,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import llama_loop
 import llama_plot
 from llama_lang import tr
 
@@ -24,7 +25,7 @@ UB_VALUES = ("256", "512", "1024", "2048", "4096")
 KV_VALUES = ("f16", "q8_0", "q4_0")
 SPEC_VALUES = ("none", "ngram-simple", "ngram-mod")
 SPEC_MTP_VALUES = ("draft-mtp", "draft-mtp,ngram-mod")
-MOE_FIELDS = ("cpu_moe", "n_cpu_moe", "moe_cache")
+MOE_FIELDS = ("cpu_moe", "n_cpu_moe", "moe_cache", "override_tensor")
 PANEL_BACKGROUND = "#fff4d6"
 LIST_BACKGROUND = "#ffffff"
 LIST_SELECTED = "#d9d8d3"
@@ -477,6 +478,8 @@ class OptimizeWindow(tk.Toplevel):
 
     def _new_step(self, key):
         title, flag, _ = TEXTS[key]
+        if key == "ncmoe" and self.info.get("loop"):
+            flag = "-ot"  # Loop-Modelle verteilen die Experten über -ot, erst die äußeren Schichten.
         return {"key": key, "title": title, "flag": flag, "quality": key in QUALITY_STEPS, "model": self.model.stem, "time": self.stamp, "points": [],
                 "selected": None, "done": False, "skipped": False, "image": str(self.folder / f"{len(self.steps) + 1:02d}_{key}.png")}
 
@@ -645,7 +648,7 @@ class OptimizeWindow(tk.Toplevel):
         if key == "context":
             settings.update(self._moe_settings(settings, context))
         elif key == "ncmoe":
-            settings.update(ngl="all", cpu_moe="", n_cpu_moe=str(value))
+            settings.update(self.app.optimize_moe_fields(int(value)))
         elif key == "threads":
             settings["threads"] = "" if value == "auto" else str(value)
         elif key == "ub":
@@ -667,7 +670,7 @@ class OptimizeWindow(tk.Toplevel):
         if not self.info.get("expert_layers") or any(settings.get(key, "").strip() for key in MOE_FIELDS):
             return {}
         suggestion = self.app.optimize_moe_suggestion(settings, context, self.free)
-        return {"ngl": "all", "n_cpu_moe": str(suggestion["n_cpu_moe"])} if suggestion else {}
+        return self.app.optimize_moe_fields(suggestion["n_cpu_moe"]) if suggestion else {}
 
     def _plan(self, step):
         key = step["key"]
@@ -675,6 +678,9 @@ class OptimizeWindow(tk.Toplevel):
             return range_contexts(*self.range, self.app.optimize_limit(self.current))
         if key == "ncmoe":
             current = self.current.get("n_cpu_moe", "").strip()
+            if self.info.get("loop"):
+                count = llama_loop.offload_count(self.info, self.current.get("override_tensor", ""))
+                current = str(count) if count else ""
             layers = self.info["expert_layers"]
             suggestion = self.app.optimize_moe_suggestion(self.current, int(self.current["ctx_size"]), self.free)
             center = int(current) if current.isdigit() else suggestion["n_cpu_moe"] if suggestion else layers // 2
@@ -737,7 +743,7 @@ class OptimizeWindow(tk.Toplevel):
     def _cpu_share(self):
         """Rechnet bei der gewählten Kontextgröße ein Teil des Modells auf der CPU? Experten im RAM oder ein Modell, das nicht ganz in den VRAM passt."""
         current = self.current
-        if current.get("cpu_moe") or current.get("n_cpu_moe", "").strip() not in ("", "0"):
+        if current.get("cpu_moe") or current.get("n_cpu_moe", "").strip() not in ("", "0") or current.get("override_tensor", "").strip():
             return True
         if current.get("ngl", "").strip() == "0":
             return True
@@ -784,7 +790,7 @@ class OptimizeWindow(tk.Toplevel):
                 break
             point["value"] = str(value)
             point["label"] = llama_plot.compact_tokens(int(value)) if target["key"] in SWEEP_STEPS else tr(str(value))
-            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "n_cpu_moe", "threads", "ubatch", "batch", "spec_type", "cache_k", "cache_v")}
+            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "n_cpu_moe", "override_tensor", "threads", "ubatch", "batch", "spec_type", "cache_k", "cache_v")}
             point["seconds"] = round(time.perf_counter() - started, 1)
             self.app.events.put(lambda p=point, at=position, into=target: self._on_point(into, p, at))
         self.app.events.put(lambda: self._on_measured(step, cancel.is_set()))
@@ -892,7 +898,7 @@ class OptimizeWindow(tk.Toplevel):
 
     @staticmethod
     def _fields(key):
-        return {"ncmoe": ("ngl", "n_cpu_moe"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
+        return {"ncmoe": ("ngl", "n_cpu_moe", "override_tensor"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
 
     def _await_choice(self, step, best):
         """Bei den Kontextgrößen ist die Empfehlung vorgewählt. Bei KV-Typen bleibt der bisherige Wert, weil sie die Qualität berühren."""
@@ -1017,7 +1023,7 @@ class OptimizeWindow(tk.Toplevel):
             if key == "context":
                 # Ein später gemessenes -ncmoe bleibt, auch wenn der Kontext nachträglich wechselt.
                 if not any(other["key"] == "ncmoe" and other["done"] for other in self.steps):
-                    self.current.update({name: point["settings"][name] for name in ("ngl", "n_cpu_moe")})
+                    self.current.update({name: point["settings"].get(name, "") for name in ("ngl", "n_cpu_moe", "override_tensor")})
                 self.base_point = point
         else:
             self.current[self._start_value(key)] = point["value"]

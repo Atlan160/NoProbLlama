@@ -38,7 +38,7 @@ Start the wizard with the **Optimize model** button in the top bar. On the left,
 
 1. **Context size (`-c`):** You set the range to measure, for example from 8k to 260k. The program places up to 7 measuring points in it, one of them at the estimated VRAM limit. The range is checked against the model's maximum: if "To" is above it, the program only measures up to the maximum and tells you so. You then see the speed and choose the size you want to use. The largest size without a noticeable loss of speed is preselected.
 2. **Parameters that do not affect quality:** The program measures them one after the other and picks the best value each time:
-   - `-ncmoe`, MoE models only: the highest answer speed, or the value that uses less VRAM if the speed is nearly the same. If the best value is at the edge of the series, the program keeps searching in that direction.
+   - `-ncmoe`, MoE models only: the highest answer speed, or the value that uses less VRAM if the speed is nearly the same. If the best value is at the edge of the series, the program keeps searching in that direction. For loop models such as Inkling 2, whose middle layers run several times per token, the step measures `-ot` instead: the experts of the outer layers go to RAM first, the looped ones stay in VRAM where possible. With Inkling 2 Mini (Q4_K_M) on 12 GB, this gave 34.6 instead of 27.4 Tok/s compared with `-ncmoe` and the same number of layers.
    - `-t`, only when part of the model computes on the CPU (experts in RAM, or a model that does not fully fit in VRAM): automatic and several thread counts are measured. Automatic stays unless something is at least 2% faster. The step can be deselected before starting, and it is deselected by default for MoE models, where it brings little.
    - `-ub`: the fastest prompt reading that does not hurt answer speed.
    - `--spec-type`: New and repeated text are measured. It picks the fastest on repeated text that costs new text at most 5%.
@@ -172,6 +172,7 @@ These files are listed in `.gitignore` and do not end up in the repository.
 | `llama_plot.py` | Charts of the measurements |
 | `llama_lang.py` | Language selection and translation |
 | `llama_dictate.py` | Recording and transcription for dictation |
+| `llama_loop.py` | Loop models: offload order and `-ot` expression |
 | `llama_update.py` | llama.cpp update from GitHub |
 | `lang/en.json` | English texts |
 

@@ -26,6 +26,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import llama_lang
 import llama_history
+import llama_loop
 import llama_plot
 import llama_update
 from llama_lang import tr
@@ -76,6 +77,7 @@ PROJECTOR_ARCHITECTURES = ("clip", "mtmd")
 FIT_RESERVE_MIB = 1024  # Gilt in llama.cpp, wenn das Feld --fit-target leer ist.
 FIT_SMALL_RESERVE_MIB = 256  # Unsere Vorgabe. Darüber weist die VRAM-Prüfung auf das Feld hin.
 BUFFER_RESERVE_MIB = 350  # Zusatz bei Experten im RAM, gemessen mit Qwen3.6-35B-A3B. Normale Modelle brauchen ihn nicht.
+AUTO_PARALLEL = 4  # Ohne -np legt llama-server 4 Slots an (n_parallel = auto).
 FIT_MIN_CONTEXT = 4096  # Standardwert von --fit-ctx
 KV_TYPE_BITS = {"f32": 32, "f16": 16, "bf16": 16, "q8_0": 8, "q4_0": 4, "q4_1": 4, "iq4_nl": 4, "q5_0": 5, "q5_1": 5}
 KV_FALLBACK_MIB_PER_TOKEN = 0.03  # Nur wenn die Datei keine Angaben zu den Attention-Köpfen enthält.
@@ -469,6 +471,12 @@ def read_gguf_info(path):
     template = meta.get("tokenizer.chat_template")
     expert_bytes = sum(expert_layers.values())
     units = kv_layer_units(meta, arch, blocks, attention_layers)
+    shared = whole_number(value("attention.shared_kv_layers"))
+    if shared and units:  # Gemma 3n/4 E-Modelle: Die letzten Schichten nutzen den KV-Cache früherer mit und belegen keinen eigenen.
+        units = [unit for unit in units if unit[0] < blocks - shared]
+    loop = llama_loop.read_loop(value)
+    if loop and units:  # llama.cpp legt für jeden weiteren Durchlauf eigene KV-Plätze der geloopten Schichten an.
+        units = units + [unit for unit in units if loop["start"] <= unit[0] < loop["end"]] * (loop["passes"] - 1)
     return {
         "blocks": blocks,
         "kv_layers": units,
@@ -479,6 +487,8 @@ def read_gguf_info(path):
         "swa_layers": sorted(swa_layers or ()),
         "expert_layers": len(expert_layers),
         "expert_mib": expert_bytes / 1024 ** 2,
+        "expert_by_layer": {layer: size / 1024 ** 2 for layer, size in expert_layers.items()},
+        "loop": loop,
         "always_mib": (total_bytes - expert_bytes) / 1024 ** 2,
         "name": meta.get("general.name") if isinstance(meta.get("general.name"), str) and meta.get("general.name") else path.stem,
         "arch": arch,
@@ -602,14 +612,48 @@ def kv_parts(info, cache_k="", cache_v="", gpu_layers=None, swa_full=False):
     return full, window
 
 
-def kv_estimate_mib(info, context, cache_k="", cache_v="", gpu_layers=None, ubatch=512, swa_full=False):
+def kv_estimate_mib(info, context, cache_k="", cache_v="", gpu_layers=None, ubatch=512, swa_full=False, parallel=AUTO_PARALLEL):
     """Größe des KV-Caches im VRAM. Layer mit gleitendem Fenster halten höchstens Fenster plus einen Rechenblock, wie llama.cpp es anlegt."""
     full, window = kv_parts(info, cache_k, cache_v, gpu_layers, swa_full)
-    return full * context + window * min(context, swa_tokens(info, ubatch))
+    return full * context + window * min(context, swa_tokens(info, ubatch, parallel))
 
 
-def swa_tokens(info, ubatch):
-    return (info.get("swa_window") or 0) + ubatch
+def parallel_slots(values):
+    value = values.get("parallel", "").strip()
+    return int(value) if value.isdigit() and int(value) > 0 else AUTO_PARALLEL
+
+
+def swa_tokens(info, ubatch, parallel=AUTO_PARALLEL):
+    """Plätze im Fenster-Cache. llama.cpp hält das Fenster für jeden Slot einzeln, dazu einen Rechenblock."""
+    return (info.get("swa_window") or 0) * parallel + ubatch
+
+
+def expert_layer_list(info):
+    return sorted(info.get("expert_by_layer") or range(info.get("expert_layers") or 0))
+
+
+def expert_layer_mib(info, layer):
+    by_layer = info.get("expert_by_layer") or {}
+    return by_layer[layer] if layer in by_layer else info["expert_mib"] / max(1, info["expert_layers"])
+
+
+def experts_on_cpu(info, values):
+    """Schichten, deren Experten im RAM liegen: alle mit -cmoe, die ersten N mit -ncmoe, dazu was -ot auf die CPU legt."""
+    if not info.get("expert_layers"):
+        return set()
+    layers = expert_layer_list(info)
+    if values.get("cpu_moe"):
+        return set(layers)
+    n_cpu_moe = values.get("n_cpu_moe", "").strip()
+    found = set(layers[:int(n_cpu_moe)]) if n_cpu_moe.isdigit() else set()
+    return found | llama_loop.cpu_layers(values.get("override_tensor", ""), layers)
+
+
+def moe_fields(info, count):
+    """Felder, die count Expertenschichten in den RAM legen. Bei Loop-Modellen über -ot, erst die äußeren Schichten."""
+    if info.get("loop"):
+        return {"ngl": "all", "cpu_moe": "", "n_cpu_moe": "", "override_tensor": llama_loop.offload(info, count)}
+    return {"ngl": "all", "cpu_moe": "", "n_cpu_moe": str(count)}
 
 
 def estimate_vram(info, values, free_mib, spec_type=""):
@@ -619,11 +663,9 @@ def estimate_vram(info, values, free_mib, spec_type=""):
     no_gpu = ngl == "0" or values.get("device", "").strip() == "none"
     weights, buffer = total, 0
     n_cpu_moe = values.get("n_cpu_moe", "").strip()
-    if info["expert_layers"] and values.get("cpu_moe"):
-        weights, buffer = info["always_mib"], BUFFER_RESERVE_MIB
-    elif info["expert_layers"] and n_cpu_moe.isdigit():
-        on_gpu = max(0, info["expert_layers"] - int(n_cpu_moe))
-        weights = info["always_mib"] + info["expert_mib"] * on_gpu / info["expert_layers"]
+    on_cpu = experts_on_cpu(info, values)
+    if on_cpu:
+        weights = total - sum(expert_layer_mib(info, layer) for layer in on_cpu)
         buffer = BUFFER_RESERVE_MIB
     elif ngl.isdigit() and info["blocks"] and int(ngl) < info["blocks"]:
         weights = total * int(ngl) / info["blocks"]
@@ -642,7 +684,8 @@ def estimate_vram(info, values, free_mib, spec_type=""):
     ubatch = int(values.get("ubatch", "").strip()) if values.get("ubatch", "").strip().isdigit() else 512
     swa_full = bool(values.get("swa_full", "").strip())
     per_token, window_mib = kv_parts(info, cache_k, cache_v, gpu_layers, swa_full) if kv_on_gpu else (0.0, 0.0)
-    window_kv = window_mib * swa_tokens(info, ubatch)  # Ab dieser Größe wächst der Fenster-Teil nicht mehr.
+    parallel = parallel_slots(values)
+    window_kv = window_mib * swa_tokens(info, ubatch, parallel)  # Ab dieser Größe wächst der Fenster-Teil nicht mehr.
     trained = info["context"] or 0
     max_context = None
     if usable is not None and (per_token or window_mib):
@@ -662,7 +705,7 @@ def estimate_vram(info, values, free_mib, spec_type=""):
         context = max(max_context or 0, int(fit_ctx) if fit_ctx.isdigit() else FIT_MIN_CONTEXT)
     else:
         context = trained or 32768
-    kv = per_token * context + window_mib * min(context, swa_tokens(info, ubatch))
+    kv = per_token * context + window_mib * min(context, swa_tokens(info, ubatch, parallel))
     needed = weights + kv + buffer + extra
     over = 0 if usable is None else max(0, needed - usable)
     return {
@@ -728,10 +771,16 @@ def moe_suggestion(info, free_mib, context, reserve_mib=FIT_RESERVE_MIB, cache_k
     layer_mib = info["expert_mib"] / layers
     needed = info["always_mib"] + kv_estimate_mib(info, context, cache_k, cache_v) + BUFFER_RESERVE_MIB
     budget = free_mib - reserve_mib - needed
-    on_gpu = min(layers, max(0, int(budget // layer_mib)))
+    order = llama_loop.offload_order(info)
+    remaining, count = info["expert_mib"], 0
+    while count < len(order) and remaining > budget:  # Bei Loop-Modellen wandern zuerst die äußeren Schichten in den RAM.
+        remaining -= expert_layer_mib(info, order[count])
+        count += 1
     return {
-        "n_cpu_moe": layers - on_gpu,
-        "on_gpu": on_gpu,
+        "n_cpu_moe": count,
+        "on_gpu": layers - count,
+        "override_tensor": llama_loop.offload(info, count) if info.get("loop") else "",
+        "loop": info.get("loop"),
         "layers": layers,
         "layer_mib": layer_mib,
         "needed_mib": needed,
@@ -1486,7 +1535,8 @@ class App(tk.Tk):
         text.yview_moveto(0)
         suggestion = self._moe_suggestion()
         if opt.key in MOE_KEYS and suggestion and suggestion["on_gpu"]:
-            label = tr("Vorschlag übernehmen: -ngl all und -ncmoe {n_cpu_moe}", n_cpu_moe=suggestion['n_cpu_moe']) if suggestion["n_cpu_moe"] \
+            label = (tr("Vorschlag übernehmen: -ngl all und -ot für {n_cpu_moe} äußere Schichten", n_cpu_moe=suggestion['n_cpu_moe']) if suggestion["loop"]
+                     else tr("Vorschlag übernehmen: -ngl all und -ncmoe {n_cpu_moe}", n_cpu_moe=suggestion['n_cpu_moe'])) if suggestion["n_cpu_moe"] \
                 else tr("Vorschlag übernehmen: -ngl all")
             self.help_apply.configure(text=label)
             self.help_apply.pack(side="bottom", pady=8, before=text)
@@ -1736,6 +1786,14 @@ class App(tk.Tk):
             if details and not projector_fits(info, details):
                 out.append(tr("Der Multimodal-Projektor {name} gehört zu {owner} und passt nicht zu diesem Modell. Bilder funktionieren damit nicht, "
                               "der Start kann scheitern.", name=projector.name, owner=details.get("general.name") or details.get("general.basename") or "?"))
+        loop = info.get("loop") if info else None
+        if loop and loop["layout"] == "unsloth":
+            out.append(tr("Diese Datei hat Unsloths eigenes Loop-Format, das offizielle llama.cpp lädt sie nicht. "
+                          "Nimm die Datei aus dem Ordner Mainline_Support derselben Seite."))
+        if loop and values.get("n_cpu_moe", "").strip() not in ("", "0") and info.get("expert_layers"):
+            out.append(tr("Loop-Modell: -ncmoe lagert ab Schicht 0 aus und trifft so auch die geloopten Schichten {start} bis {last}. "
+                          "Schneller ist -ot mit den äußeren Schichten, der Vorschlag im ?-Fenster von -ncmoe trägt es ein.",
+                          start=loop["start"], last=loop["end"] - 1))
         if info.get("missing_parts"):
             out.append(tr("Von diesem Modell fehlen {missing_parts} Teildateien, der Start wird scheitern.", missing_parts=info['missing_parts']))
         if "draft-mtp" in values["spec_type"] and info and not info["mtp_layers"]:
@@ -1788,6 +1846,12 @@ class App(tk.Tk):
         if not s["on_gpu"]:
             return facts + tr("\nEs passt keine ganze Expertenschicht in den VRAM. Nutze -cmoe, und verkleinere bei Bedarf den Kontext.")
         running = tr("\nLäuft gerade ein Server, ist der freie VRAM zu niedrig angesetzt.") if self.proc else ""
+        loop = s["loop"]
+        if loop:
+            return (facts + tr("\nLoop-Modell: Die Schichten {start} bis {last} laufen pro Token {passes}-mal. Ihre Experten bleiben möglichst im VRAM, "
+                               "in den RAM kommen zuerst die äußeren. -ncmoe zählt stur ab Schicht 0, deshalb geht das über -ot. Vorschlag: -ngl all "
+                               "und -ot für {n_cpu_moe} Schichten. Das ist eine Schätzung, prüfe sie im Speedtest.",
+                               start=loop["start"], last=loop["end"] - 1, passes=loop["passes"], n_cpu_moe=s["n_cpu_moe"]) + running)
         return (facts + tr("\nDamit passen etwa {on_gpu} Expertenschichten auf die GPU. Vorschlag: -ngl all und -ncmoe "
             "{n_cpu_moe}. Das ist eine Schätzung, prüfe sie im Speedtest.", on_gpu=s['on_gpu'], n_cpu_moe=s['n_cpu_moe']) + running)
 
@@ -1795,10 +1859,9 @@ class App(tk.Tk):
         suggestion = self._moe_suggestion()
         if not suggestion:
             return
-        self.vars["ngl"].set("all")
-        self.vars["cpu_moe"].set("")
         self.vars["moe_cache"].set("")
-        self.vars["n_cpu_moe"].set(str(suggestion["n_cpu_moe"]) if suggestion["n_cpu_moe"] else "")
+        for key, value in moe_fields(self.model_info, suggestion["n_cpu_moe"]).items():
+            self.vars[key].set("" if value == "0" else value)
 
     def copy_command(self):
         self.clipboard_clear()
@@ -2546,6 +2609,9 @@ class App(tk.Tk):
         trained = self.model_info.get("context")
         low = min(SWEEP_GRID[0], trained) if trained else SWEEP_GRID[0]
         return low, sweep_contexts(limit, trained)[-1], limit, trained
+
+    def optimize_moe_fields(self, count):
+        return moe_fields(self.model_info, count)
 
     def optimize_moe_suggestion(self, values, context, free):
         if free is None:

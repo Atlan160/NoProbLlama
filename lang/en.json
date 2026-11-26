@@ -992,6 +992,10 @@
   "llama.cpp b{build} wird heruntergeladen: {done} von {total} MiB": "Downloading llama.cpp b{build}: {done} of {total} MiB",
   "Das Update ist fehlgeschlagen: {err}": "The update failed: {err}",
   " Gilt ab dem nächsten Start des Servers.": " Applies from the next server start.",
-  "llama.cpp b{build} ist installiert und eingestellt: {folder}. Die bisherige Version liegt weiter unter {previous}.": "llama.cpp b{build} is installed and selected: {folder}. The previous version is still in {previous}."
+  "llama.cpp b{build} ist installiert und eingestellt: {folder}. Die bisherige Version liegt weiter unter {previous}.": "llama.cpp b{build} is installed and selected: {folder}. The previous version is still in {previous}.",
+  "Vorschlag übernehmen: -ngl all und -ot für {n_cpu_moe} äußere Schichten": "Apply suggestion: -ngl all and -ot for {n_cpu_moe} outer layers",
+  "\nLoop-Modell: Die Schichten {start} bis {last} laufen pro Token {passes}-mal. Ihre Experten bleiben möglichst im VRAM, in den RAM kommen zuerst die äußeren. -ncmoe zählt stur ab Schicht 0, deshalb geht das über -ot. Vorschlag: -ngl all und -ot für {n_cpu_moe} Schichten. Das ist eine Schätzung, prüfe sie im Speedtest.": "\nLoop model: layers {start} to {last} run {passes} times per token. Their experts stay in VRAM where possible, the outer ones go to RAM first. -ncmoe simply counts from layer 0, so this uses -ot. Suggestion: -ngl all and -ot for {n_cpu_moe} layers. This is an estimate, check it in the speed test.",
+  "Diese Datei hat Unsloths eigenes Loop-Format, das offizielle llama.cpp lädt sie nicht. Nimm die Datei aus dem Ordner Mainline_Support derselben Seite.": "This file uses Unsloth's own loop format, which official llama.cpp does not load. Use the file from the Mainline_Support folder of the same page.",
+  "Loop-Modell: -ncmoe lagert ab Schicht 0 aus und trifft so auch die geloopten Schichten {start} bis {last}. Schneller ist -ot mit den äußeren Schichten, der Vorschlag im ?-Fenster von -ncmoe trägt es ein.": "Loop model: -ncmoe offloads from layer 0 on and so also hits the looped layers {start} to {last}. -ot with the outer layers is faster, the suggestion in the ? window of -ncmoe fills it in."
  }
 }

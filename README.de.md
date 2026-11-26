@@ -36,7 +36,7 @@ Den Assistenten startest du mit dem Knopf **Modell optimieren** in der oberen Le
 
 1. **Kontextgröße (`-c`):** Du gibst an, in welchem Bereich gemessen wird, zum Beispiel von 8k bis 260k. Das Programm verteilt darin bis zu 7 Messpunkte, einer davon liegt an der geschätzten VRAM-Grenze. Der Bereich wird gegen das Maximum des Modells geprüft: Liegt „Bis“ darüber, misst das Programm nur bis zum Maximum und sagt dir das. Danach siehst du das Tempo und wählst die Größe, die du nutzen möchtest. Vorgewählt ist die größte ohne merklichen Tempoverlust.
 2. **Parameter ohne Einfluss auf die Qualität:** Das Programm misst sie der Reihe nach und wählt jeweils den besten Wert:
-   - `-ncmoe`, nur bei MoE-Modellen: das höchste Antworttempo, bei fast gleichem Tempo der Wert mit weniger VRAM. Liegt das Beste am Rand der Messreihe, sucht das Programm in dieser Richtung weiter.
+   - `-ncmoe`, nur bei MoE-Modellen: das höchste Antworttempo, bei fast gleichem Tempo der Wert mit weniger VRAM. Liegt das Beste am Rand der Messreihe, sucht das Programm in dieser Richtung weiter. Bei Loop-Modellen wie Inkling 2, deren mittlere Schichten pro Token mehrmals laufen, misst der Schritt stattdessen `-ot`: In den RAM kommen zuerst die Experten der äußeren Schichten, die geloopten bleiben möglichst im VRAM. Bei Inkling 2 Mini (Q4_K_M) auf 12 GB brachte das 34,6 statt 27,4 Tok/s gegenüber `-ncmoe` mit gleich vielen Schichten.
    - `-t`, nur wenn ein Teil des Modells auf der CPU rechnet (Experten im RAM oder ein Modell, das nicht ganz in den VRAM passt): Gemessen werden automatisch und mehrere Thread-Zahlen. Automatisch bleibt, solange nichts mindestens 2 % schneller ist. Vor dem Start lässt sich der Schritt abwählen, bei MoE-Modellen ist er von vornherein abgewählt, weil er dort wenig bringt.
    - `-ub`: das schnellste Einlesen, ohne dass das Antworttempo leidet.
    - `--spec-type`: Gemessen werden neuer und wiederholter Text. Gewählt wird das Schnellste bei wiederholtem Text, das neuen Text höchstens 5 % kostet.
@@ -170,6 +170,7 @@ Diese Dateien stehen in der `.gitignore` und landen nicht im Repository.
 | `llama_plot.py` | Diagramme der Messungen |
 | `llama_lang.py` | Sprachauswahl und Übersetzung |
 | `llama_dictate.py` | Aufnahme und Erkennung fürs Diktieren |
+| `llama_loop.py` | Loop-Modelle: Reihenfolge des Auslagerns und `-ot`-Ausdruck |
 | `llama_update.py` | llama.cpp-Update von GitHub |
 | `lang/en.json` | Englische Texte |
 
