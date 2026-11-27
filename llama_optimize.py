@@ -208,6 +208,55 @@ def mark_overflow(points, total):
             point["overflow"] = True
 
 
+MOE_MIN_COST_SHARE = 0.25  # Untergrenze für die Kosten einer Schicht beim Nachsuchen, als Anteil ihrer Größe.
+
+
+def moe_outer_count(info):
+    """Zahl der äußeren, nur einmal gerechneten Expertenschichten eines Loop-Modells. 0 bei anderen Modellen."""
+    loop = info.get("loop")
+    if not loop:
+        return 0
+    return sum(1 for layer in llama_loop.offload_order(info) if not loop["start"] <= int(layer) < loop["end"])
+
+
+def moe_refine(points, sizes, outer=0):
+    """Nächster Punkt näher an der echten Grenze, oder None. Nur mit Puffergrößen aus dem Log.
+    Nicht jede Schicht kostet auf der GPU ihre volle Größe: Bei Inkling 2 kopiert llama.cpp die Experten geloopter Schichten im RAM
+    ohnehin in den Rechenpuffer, auf der GPU kosten sie dann nur rund ein Drittel. Deshalb wird die Steigung aus zwei Messungen genommen
+    und so lange näher an die Grenze gegangen, bis die Nachbarschicht überläuft oder kein Platz mehr bleibt."""
+    known = [point for point in points if str(point["value"]).isdigit() and point.get("vram_need") and point.get("vram_free")]
+    safe = [point for point in known if not point.get("overflow")]
+    if not safe:
+        return None
+    lowest = min(safe, key=lambda point: int(point["value"]))
+    count = int(lowest["value"])
+    below = [int(point["value"]) for point in known if point.get("overflow") and int(point["value"]) < count]
+    floor = max(below) + 1 if below else 0
+    if count <= floor:
+        return None
+    others = [point for point in known if point is not lowest]
+    average = sum(sizes) / max(1, len(sizes))
+    slope = 0.0
+    if others:  # Ohne zweiten Punkt gilt die Untergrenze, dann wird vorsichtig ein Punkt weiter unten probiert.
+        neighbour = min(others, key=lambda point: abs(int(point["value"]) - count))
+        slope = abs(neighbour["vram_need"] - lowest["vram_need"]) / max(1, abs(int(neighbour["value"]) - count))
+    slope = max(slope, average * MOE_MIN_COST_SHARE)
+    limit = min(point["vram_free"] for point in known) - VRAM_MARGIN_MIB  # Der freie VRAM schwankt mit dem Desktop, der kleinste Wert gilt.
+    steps = int((limit - lowest["vram_need"]) // slope)
+    flat = not others or slope <= average * MOE_MIN_COST_SHARE
+    if steps < 1 and outer and count > outer and flat:
+        # Geloopte Schichten auf die GPU zu holen kostet fast nichts, weil ihr Platz im Rechenpuffer frei wird (Inkling 2: 18 bis 24
+        # Schichten im RAM brauchten gleich viel VRAM). Deshalb weiter Richtung äußere Schichten, auch ohne rechnerischen Platz.
+        steps = min(MOE_SAFE_STEP, count - outer)
+    if steps < 1:
+        return None
+    tried = {int(point["value"]) for point in points if str(point["value"]).isdigit()}
+    candidate = max(floor, count - steps)
+    while candidate in tried and candidate < count:
+        candidate += 1
+    return candidate if candidate < count else None
+
+
 def moe_start(estimate, layers, total):
     """Erste Messpunkte. Mit bekannter Kartengröße ein sicherer Punkt über der Schätzung, aus dem sich die Grenze hochrechnen lässt.
     Passt das Modell laut Schätzung nicht ganz in den VRAM, kommt -cmoe dazu. Ohne Kartengröße wie bisher um die Schätzung herum."""
@@ -215,7 +264,7 @@ def moe_start(estimate, layers, total):
     return [str(value) for value in plan] + ([CPU_MOE] if estimate > 0 else [])
 
 
-def moe_next(points, layers, sizes, total, cache_ok):
+def moe_next(points, layers, sizes, total, cache_ok, outer=0):
     """Nächste Messpunkte nach den bisherigen. Leer, wenn die Suche fertig ist.
     Aus dem Punkt, der am knappsten sicher in den VRAM passt, wird die Grenze berechnet und dort sowie zwei Schichten darüber gemessen.
     Liegen Experten im RAM, kommt -cmoe mit einem Cache dazu, der den übrigen VRAM füllt."""
@@ -242,6 +291,9 @@ def moe_next(points, layers, sizes, total, cache_ok):
             wanted.append(min(layers, best + MOE_STEP))
         if fit > 0:
             wanted.append(CPU_MOE)
+        closer = moe_refine(points, sizes, outer) if str(fit) in tried else None  # Erst nach dem Punkt an der berechneten Grenze.
+        if closer is not None:
+            wanted.insert(0, closer)
     else:  # Noch kein Punkt passt sicher: weiter in Richtung RAM.
         highest = max((int(point["value"]) for point in points if str(point["value"]).isdigit()), default=-MOE_SAFE_STEP)
         if highest < layers:
@@ -902,7 +954,8 @@ class OptimizeWindow(tk.Toplevel):
         """Markiert übergelaufene Punkte und liefert die nächsten Messpunkte des MoE-Schritts."""
         total = self.app.optimize_vram_total()
         mark_overflow(step["points"], total)
-        return moe_next(step["points"], self.info["expert_layers"], moe_layer_sizes(self.info), total, self.app.optimize_single_gpu())
+        return moe_next(step["points"], self.info["expert_layers"], moe_layer_sizes(self.info), total, self.app.optimize_single_gpu(),
+                        moe_outer_count(self.info))
 
     def _moe_settings(self, settings, context):
         """Ohne eigene MoE-Felder bekommt jede Kontextgröße die passende Verteilung, sonst würde --fit das Modell ausbremsen."""
