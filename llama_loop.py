@@ -9,9 +9,10 @@ import re
 EXPERT_NAMES = ("ffn_gate_up_exps", "ffn_down_exps", "ffn_up_exps", "ffn_gate_exps")
 
 
-def read_loop(value):
+def read_loop(value, blocks=None):
     """Loop-Angaben aus den Metadaten. value(suffix) liest einen Schlüssel der Architektur.
-    Offizielles llama.cpp: loop.start/end/count. Unsloths eigenes Format: loop.core_start/core_end und num_loops."""
+    Offizielles llama.cpp: loop.start/end/count. Unsloths eigenes Format: loop.core_start/core_end und num_loops.
+    Nur num_loops ohne Bereich (Nanbeige 4.3): Das ganze Modell läuft mehrmals, llama.cpp zählt dann blocks × num_loops Schichten."""
     def number(suffix):
         found = value(suffix)
         return found if isinstance(found, int) and not isinstance(found, bool) else None
@@ -21,6 +22,8 @@ def read_loop(value):
     if start is None:
         start, end, passes = number("loop.core_start"), number("loop.core_end"), number("num_loops")
         layout = "unsloth"
+    if start is None and end is None and passes and blocks:
+        start, end, layout = 0, blocks, "whole"
     if start is None or end is None or not passes or passes < 2 or end <= start:
         return None
     return {"start": start, "end": end, "passes": passes, "layout": layout}

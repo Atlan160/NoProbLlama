@@ -84,7 +84,8 @@ BUFFER_RESERVE_MIB = 350  # Zusatz bei Experten im RAM, gemessen mit Qwen3.6-35B
 LOAD_NONE_RAM_RESERVE_MIB = 4096  # So viel RAM soll neben den ausgelagerten Experten frei bleiben, sonst bleibt es bei mmap.
 AUTO_PARALLEL = 4  # Ohne -np legt llama-server 4 Slots an (n_parallel = auto).
 FIT_MIN_CONTEXT = 4096  # Standardwert von --fit-ctx
-KV_TYPE_BITS = {"f32": 32, "f16": 16, "bf16": 16, "q8_0": 8, "q4_0": 4, "q4_1": 4, "iq4_nl": 4, "q5_0": 5, "q5_1": 5}
+# Bits pro Wert samt Skalierungsfaktoren: q8_0 speichert 32 Werte in 34 Bytes, q4_0 in 18, q4_1 in 20, q5_0 in 22, q5_1 in 24.
+KV_TYPE_BITS = {"f32": 32, "f16": 16, "bf16": 16, "q8_0": 8.5, "q4_0": 4.5, "q4_1": 5, "iq4_nl": 4.5, "q5_0": 5.5, "q5_1": 6}
 KV_FALLBACK_MIB_PER_TOKEN = 0.03  # Nur wenn die Datei keine Angaben zu den Attention-Köpfen enthält.
 MTP_OVERHEAD_MIB = 450  # Gemessen mit Qwen3.8 IQ3 bei 8192 Kontext.
 VRAM_TIGHT_MIB = 300  # So weit lag die Formel in den Messungen höchstens daneben, ohne die Ausreißer bei MoE.
@@ -494,7 +495,7 @@ def read_gguf_info(path):
     shared = whole_number(value("attention.shared_kv_layers"))
     if shared and units:  # Gemma 3n/4 E-Modelle: Die letzten Schichten nutzen den KV-Cache früherer mit und belegen keinen eigenen.
         units = [unit for unit in units if unit[0] < blocks - shared]
-    loop = llama_loop.read_loop(value)
+    loop = llama_loop.read_loop(value, blocks)
     if loop and units:  # llama.cpp legt für jeden weiteren Durchlauf eigene KV-Plätze der geloopten Schichten an.
         units = units + [unit for unit in units if loop["start"] <= unit[0] < loop["end"]] * (loop["passes"] - 1)
     return {
