@@ -1398,7 +1398,7 @@ class App(tk.Tk):
         ttk.Label(top, text=tr("Profil")).grid(row=5, column=0, sticky="w", padx=(0, 6))
         row = ttk.Frame(top)
         row.grid(row=5, column=1, columnspan=2, sticky="ew", pady=2)
-        self.profile_box = ttk.Combobox(row, textvariable=self.profile_var, width=32)
+        self.profile_box = ttk.Combobox(row, textvariable=self.profile_var, width=48)
         self.profile_box.pack(side="left")
         self.profile_box.bind("<<ComboboxSelected>>", lambda _: self.load_profile())
         ttk.Button(row, text=tr("Speichern"), command=self.save_profile).pack(side="left", padx=(6, 0))
