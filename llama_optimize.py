@@ -62,8 +62,10 @@ TEXTS = {
                                                "Experten-Cache. Bei Loop-Modellen wird zusätzlich getestet, ob die CPU die Experten im RAM selbst rechnet. "
                                                "Der beste Wert wird automatisch gewählt.")),
     "threads": (tr("CPU-Threads"), "-t", tr("Misst, mit wie vielen CPU-Threads der Teil des Modells im RAM am schnellsten rechnet. Automatisch bleibt, solange nichts merklich schneller ist.")),
-    "ub": (tr("Micro-Batch"), "-ub", tr("Sucht das schnellste Einlesen, ohne dass das Antworttempo leidet. Passt ein MoE-Modell nicht ganz in den VRAM, "
-                                        "liegen dabei alle Experten im RAM, damit nichts überläuft. Der beste Wert wird automatisch gewählt.")),
+    "ub": (tr("Micro-Batch"), "-ub", tr("Misst, wie schnell das Modell Prompts mit verschiedenen Micro-Batches einliest. Passt ein MoE-Modell nicht ganz in "
+                                        "den VRAM, liegen dabei alle Experten im RAM, damit nichts überläuft. Größere Werte lesen schneller ein, brauchen "
+                                        "aber mehr VRAM, und der Gewinn wird mit jedem Schritt kleiner. Die Empfehlung ist vorgewählt, du kannst einen "
+                                        "anderen Wert anklicken oder einen eigenen messen.")),
     "spec": (tr("Spekulation"), "--spec-type", tr("Misst neuen und wiederholten Text. Gewählt wird das Schnellste bei wiederholtem Text, das neuen Text höchstens 5 % kostet.")),
     "gate": (tr("Qualität"), "", ""),
     "kvq": (tr("KV-Qualität"), "-ctk / -ctv", tr("Prüft, wie stark kleinere KV-Cache-Typen die Antworten verändern und wie viel VRAM sie sparen. "
@@ -95,7 +97,7 @@ KVQ_LEVELS = {  # Stufe: (Kurztext, Farbe, Erklärung)
 QUALITY_STEPS = ("kvq", "ctk", "ctv")
 STEP_ORDER = ("context", "ub", "ncmoe", "threads", "spec", "gate", "result")
 SWEEP_STEPS = ("context", "result")
-CHOICE_STEPS = ("context", "ctk", "ctv", "result")
+CHOICE_STEPS = ("context", "ub", "ctk", "ctv", "result")
 
 
 def ok_points(points):
@@ -385,6 +387,29 @@ def ub_more(points):
     if smallest.get("tps") and not ub_can_fit(points, smallest):
         return []
     return [str(tried[0] // 2)]
+
+
+def ub_gains(points):
+    """Für jeden Micro-Batch: wie viel VRAM er mehr braucht als der kleinste und wie viel schneller er pro 100 MiB mehr einliest
+    als der nächstkleinere. Zeigt, ab wann ein größerer Wert den VRAM schlechter nutzt als etwa der Experten-Cache.
+    Liefert {Wert: (VRAM mehr, Einlesen je 100 MiB)} als fertige Texte."""
+    measured = sorted((point for point in ok_points(points) if str(point.get("value", "")).isdigit() and (point.get("vram_need") or point.get("vram"))),
+                      key=lambda point: int(point["value"]))
+    if not measured:
+        return {}
+    need = lambda point: point.get("vram_need") or point.get("vram")
+    smallest = min(need(point) for point in measured)
+    result = {}
+    previous = None
+    for point in measured:
+        more = need(point) - smallest
+        gain = ""
+        if previous is not None and point.get("prompt_tps") and previous.get("prompt_tps") and need(point) > need(previous):
+            value = (point["prompt_tps"] - previous["prompt_tps"]) / (need(point) - need(previous)) * 100
+            gain = f"{value:+.0f}"
+        result[str(point["value"])] = (f"{more:+.0f}" if more else "0", gain)
+        previous = point
+    return result
 
 
 def ub_can_fit(points, smallest):
@@ -740,7 +765,10 @@ class OptimizeWindow(tk.Toplevel):
         self.plot = ttk.Frame(page)
         self.plot.grid(row=0, column=0, sticky="nsew")
         columns = {"value": (tr("Wert"), 160), "prompt_tps": (tr("Prompt Tok/s"), 84), "tps": ("Tok/s", 52), "repeat_tps": (tr("Wiederholt"), 72), "vram": (tr("VRAM MiB"), 66),
+                   "vram_more": (tr("VRAM mehr"), 74), "gain": (tr("Prompt je 100 MiB"), 112),
                    "phases": (tr("Laden · Prompt · Antwort s"), 168), "state": (tr("Status"), 54)}
+        self.table_columns = list(columns)
+        self.ub_columns = ("vram_more", "gain")  # Nur beim Micro-Batch: was jeder Schritt an VRAM kostet und beim Einlesen bringt.
         table = ttk.Frame(page)
         table.grid(row=0, column=1, sticky="ns", padx=(8, 0))
         table.rowconfigure(1, weight=1)
@@ -759,6 +787,19 @@ class OptimizeWindow(tk.Toplevel):
         self.params = ttk.Frame(table)
         self.params.grid(row=4, column=0, sticky="w", pady=(14, 0))
         self.params.grid_remove()
+        # Eigener Micro-Batch: ein Wert zwischen den gemessenen, etwa 640 oder 768, wird nachgemessen und reiht sich in die Tabelle ein.
+        self.ub_custom = row = ttk.Frame(table)
+        row.grid(row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(row, text=tr("Eigenen Wert messen:")).pack(side="left")
+        self.ub_custom_var = tk.StringVar()
+        entry = ttk.Entry(row, textvariable=self.ub_custom_var, width=7, font=("Segoe UI", 10))
+        entry.pack(side="left", padx=(6, 6))
+        entry.bind("<Return>", lambda _: self.measure_custom_ub())
+        ttk.Button(row, text=tr("Messen"), command=self.measure_custom_ub).pack(side="left")
+        self.ub_custom_hint = tr("am besten ein Vielfaches von 64, etwa 640 oder 768")
+        self.ub_custom_note = tk.StringVar(value=self.ub_custom_hint)
+        ttk.Label(row, textvariable=self.ub_custom_note, style="Hint.TLabel", wraplength=260, justify="left").pack(side="left", padx=(8, 0))
+        row.grid_remove()
         self._ensure_canvas()
 
     def _build_gate_page(self):
@@ -985,6 +1026,11 @@ class OptimizeWindow(tk.Toplevel):
             self.redo_button.grid()
         else:
             self.redo_button.grid_remove()
+        # Eigene Micro-Batches nur im aktuellen Schritt: Später würde ein neuer Wert die Messungen danach entwerten.
+        if step["key"] == "ub" and self.shown is step and step["done"] and not self.running and not self.aborted:
+            self.ub_custom.grid()
+        else:
+            self.ub_custom.grid_remove()
         if self.shown is not step:
             button.pack(side="right")
             button.configure(text=tr("Zurück zum aktuellen Schritt"), state="normal")
@@ -1008,15 +1054,19 @@ class OptimizeWindow(tk.Toplevel):
 
     def _fill_table(self, step):
         self.table.delete(*self.table.get_children())
+        is_ub = step["key"] == "ub"
+        self.table.configure(displaycolumns=[name for name in self.table_columns if is_ub or name not in self.ub_columns])
+        gains = ub_gains(step["points"]) if is_ub else {}
         best = best_point(step["key"], step["points"])
         for index, point in enumerate(step["points"]):
             tags = ("best",) if point is best else ()
             star = "★ " if point is best else ""
             quality = self._kvq_verdict(step["key"], point.get("value"))
+            more, gain = gains.get(str(point.get("value")), ("", ""))
             self.table.insert("", "end", iid=str(index), tags=tags, values=(
                 star + str(point.get("label", point.get("value", ""))) + (f" · {quality}" if quality else ""),
                 point.get("prompt_tps", ""), point.get("tps", ""), point.get("repeat_tps", ""),
-                point.get("vram") or "", phase_text(point.get("phases")), point.get("state", "")))
+                point.get("vram") or "", more, gain, phase_text(point.get("phases")), point.get("state", "")))
         selected = next((index for index, point in enumerate(step["points"]) if str(point.get("value")) == str(step["selected"])), None)
         if selected is not None:
             self.table.selection_set(str(selected))
@@ -1274,6 +1324,8 @@ class OptimizeWindow(tk.Toplevel):
             step["points"].sort(key=lambda item: item["requested"])
         elif step["key"] == "ncmoe":  # Die Grenze steht erst nach dem ersten Punkt fest, die Reihenfolge der Messung ist also zufällig.
             step["points"].sort(key=moe_sort_key)
+        elif step["key"] == "ub":  # Eigene Werte reihen sich ein, damit der Zugewinn zum nächstkleineren Wert stimmt.
+            step["points"].sort(key=lambda item: int(item["value"]))
         self.bar.configure(value=at)
         if point.get("error"):
             self.app._log_app(tr("Optimieren, {flag} {value}: {error}", flag=step['flag'], value=point['value'], error=point['error']))
@@ -1376,11 +1428,20 @@ class OptimizeWindow(tk.Toplevel):
         key = step["key"]
         keep = self.current.get(self._start_value(key) or "", "").strip() or "f16" if key in ("ctk", "ctv") else self.current.get("ctx_size", "") if key == "result" else None
         measured = {point["value"] for point in ok_points(step["points"])}
+        if key == "ub":  # Ein eigener Wert ist gewählt, sobald er sauber gemessen ist. Sonst bleibt eine frühere Wahl, beim ersten Mal die Empfehlung.
+            pending = step.pop("pending_pick", None)
+            keep = pending if pending in measured else step.get("selected")
+            if pending and pending not in measured:
+                self.ub_custom_note.set(tr("{value} ließ sich nicht sauber messen, die bisherige Wahl bleibt.", value=pending))
+            else:
+                self.ub_custom_note.set(self.ub_custom_hint)
         if keep in measured:
             step["selected"] = keep
         else:
             step["selected"] = best["value"] if best else None
         self._fill_table(step)
+        if self.shown is step:  # Die Linie „gewählt“ im Diagramm folgt der Auswahl, etwa nach einem eigenen Micro-Batch.
+            self._draw(step)
         self._update_nav()
         if best is None:
             self.status_var.set(tr("Kein Messpunkt war erfolgreich. Prüfe das Server-Log und die Einstellungen."))
@@ -1418,6 +1479,26 @@ class OptimizeWindow(tk.Toplevel):
             self._show_params(step)
         self.pick_var.set(self._pick_text(step, best_point(step["key"], step["points"])))
         self._draw(step)
+
+    def measure_custom_ub(self):
+        """Misst einen selbst eingetragenen Micro-Batch nach. Er reiht sich in die Tabelle ein und ist danach gewählt."""
+        step = self.step
+        if step is None or step["key"] != "ub" or self.shown is not step or not step["done"] or self.running:
+            return
+        text = self.ub_custom_var.get().strip()
+        if not text.isdigit() or not UB_MIN <= int(text) <= int(UB_VALUES[-1]) * 2:
+            self.ub_custom_note.set(tr("Bitte eine ganze Zahl von {low} bis {high} eintragen.", low=UB_MIN, high=int(UB_VALUES[-1]) * 2))
+            return
+        value = str(int(text))
+        if any(str(point.get("value")) == value for point in step["points"]):
+            self.ub_custom_note.set(tr("{value} ist schon gemessen. Klicke die Zeile in der Tabelle an, um ihn zu wählen.", value=value))
+            return
+        hint = "" if int(value) % 64 == 0 else tr(" Kein Vielfaches von 64, das kann etwas Tempo kosten.")
+        self.ub_custom_note.set(tr("{value} wird gemessen.", value=value) + hint)
+        self.ub_custom_var.set("")
+        step["pending_pick"] = value
+        self.app._log_app(tr("Optimieren: -ub {value} wird nachgemessen.", value=value))
+        self._measure(step, [value])
 
     def next_step(self):
         step = self.step
@@ -1500,6 +1581,8 @@ class OptimizeWindow(tk.Toplevel):
                 if not any(other["key"] == "ncmoe" and other["done"] for other in self.steps):
                     self.current.update({name: point["settings"].get(name, "") for name in ("ngl", "n_cpu_moe", "override_tensor")})
                 self.base_point = point
+        elif key == "ub":  # Mit -ub kann auch -b angehoben worden sein, sonst kappt llama.cpp den Micro-Batch.
+            self.current.update({name: point["settings"].get(name, "") for name in self._fields(key)})
         else:
             self.current[self._start_value(key)] = point["value"]
         self.app._log_app(tr("Optimieren: {flag} {value} gewählt.", flag=step['flag'], value=point['value']))
