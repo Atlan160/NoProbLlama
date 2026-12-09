@@ -28,6 +28,7 @@ import llama_lang
 import llama_history
 import llama_loop
 import llama_plot
+import llama_rpc
 import llama_strata
 import llama_update
 from llama_lang import tr
@@ -1293,6 +1294,11 @@ class App(tk.Tk):
         self.strata_proc = None
         self.strata_ready = False
         self.strata_url = ""
+        self.rpc_proc = None  # Eigener RPC-Server, wenn dieser PC für einen anderen mitrechnet.
+        self.rpc_responder = None
+        self.rpc_address = ""
+        self.rpc_window = None
+        self.devices = []
         self.server_ready = False
         self.server_ctx = None
         self.server_url = ""
@@ -1431,9 +1437,12 @@ class App(tk.Tk):
         self.optimize_button = ttk.Button(controls, text=tr("Modell optimieren"), style="Big.TButton", command=self.open_optimizer)
         self.optimize_button.pack(side="left", padx=(6, 0))
         ttk.Button(controls, text=tr("VRAM prüfen"), style="Big.TButton", command=self.show_vram_check).pack(side="left", padx=(6, 0))
-        self.strata_button = ttk.Button(controls, text=tr("Strata starten"), style="Big.TButton", command=self.toggle_strata)
-        self.strata_button.pack(side="left", padx=(16, 0))
-        ttk.Button(controls, text="…", width=3, command=self.pick_strata_script).pack(side="left", padx=(2, 0), fill="y")
+        # Seltener Gebrauchtes hinter drei Punkten: Strata und RPC. Die Aufschrift zeigt, was davon gerade im Hintergrund läuft.
+        style.configure("Big.TMenubutton", font=("Segoe UI", 11), padding=(14, 9))
+        self.more_button = ttk.Menubutton(controls, text="⋯", style="Big.TMenubutton")
+        self.more_menu = tk.Menu(self.more_button, tearoff=0, postcommand=self._fill_more_menu)
+        self.more_button.configure(menu=self.more_menu)
+        self.more_button.pack(side="left", padx=(16, 0))
         self.status_dot = tk.Label(controls, text="●", fg="#888888", font=("Segoe UI", 13))
         self.status_dot.pack(side="left", padx=(18, 4))
         ttk.Label(controls, textvariable=self.status_var).pack(side="left")
@@ -2066,6 +2075,7 @@ class App(tk.Tk):
 
     def _set_devices(self, devices, build):
         self.build_number = build
+        self.devices = devices
         free = [int(value) for device in devices for value in re.findall(r"(\d+) MiB free", device)]
         self.vram_free = free[0] if free else None
         totals = [int(value) for device in devices for value in re.findall(r"\((\d+) MiB, \d+ MiB free", device)]
@@ -2205,6 +2215,16 @@ class App(tk.Tk):
             return
         if self.strata_proc and not messagebox.askokcancel(
                 tr("Start"), tr("Strata läuft noch. Beide teilen sich den VRAM, llama-server lädt dann eventuell langsamer oder gar nicht.")):
+            return
+        if self.rpc_proc and not messagebox.askokcancel(
+                tr("Start"), tr("Dieser PC ist als RPC-Server freigegeben. Rechnet ein anderer PC gerade darauf, teilen sich beide den VRAM.")):
+            return
+        unreachable = [(server, error) for server in llama_rpc.parse_servers(self.vars["rpc"].get())
+                       for error in [llama_rpc.check(server, timeout=2)] if error]
+        if unreachable:  # Sonst hängt llama-server beim Verbinden und bricht ohne klaren Hinweis ab.
+            messagebox.showerror(tr("Start nicht möglich"), "\n".join(
+                [tr("RPC-Server {server} nicht erreichbar: {error}", server=server, error=error) for server, error in unreachable]
+                + ["", tr("Läuft auf dem anderen PC die Freigabe (⋯ → Diesen PC freigeben)? Sonst das Feld RPC-Server leeren.")]))
             return
 
         if not self.model_info:  # Die Automatik braucht die Metadaten, auch wenn das Lesen noch läuft.
@@ -2368,7 +2388,7 @@ class App(tk.Tk):
         self.strata_url = f"http://127.0.0.1:{port}"
         self.strata_ready = False
         self._log_app(tr("Strata startet: {script}", script=script))
-        self.strata_button.configure(text=tr("Strata beenden"))
+        self._update_more_button()
         threading.Thread(target=self._read_strata, args=(self.strata_proc,), daemon=True).start()
         threading.Thread(target=self._watch_strata, args=(self.strata_proc, self.strata_url), daemon=True).start()
 
@@ -2403,17 +2423,239 @@ class App(tk.Tk):
             return
         self.strata_proc = None
         self.strata_ready = False
-        self.strata_button.configure(text=tr("Strata starten"))
+        self._update_more_button()
         if not self.server_ready:
             self.web_button.configure(state="disabled")
         self._log_app(tr("Strata beendet (Exit-Code {code}).", code=code))
         self._detect_devices()
 
     def _strata_blocks(self, title):
-        """Messungen mit Strata im Hintergrund wären verfälscht: Es belegt VRAM und Rechenzeit."""
+        """Messungen mit Strata oder einem freigegebenen RPC-Server im Hintergrund wären verfälscht: Beide belegen VRAM und Rechenzeit."""
         if self.strata_proc:
             messagebox.showinfo(title, tr("Strata läuft und belegt VRAM, die Messungen wären verfälscht. Beende Strata vorher."))
-        return bool(self.strata_proc)
+        elif self.rpc_proc:
+            messagebox.showinfo(title, tr("Dieser PC ist als RPC-Server freigegeben. Rechnet ein anderer PC darauf, wären die Messungen "
+                                          "verfälscht. Beende die Freigabe vorher (⋯ → Freigabe beenden)."))
+        return bool(self.strata_proc or self.rpc_proc)
+
+    # ---------- Menü ⋯ ----------
+
+    def _update_more_button(self):
+        running = [name for name, proc in (("Strata", self.strata_proc), ("RPC", self.rpc_proc)) if proc]
+        self.more_button.configure(text="⋯  " + tr("{names} läuft", names=" + ".join(running)) if running else "⋯")
+
+    def _fill_more_menu(self):
+        """Wird bei jedem Öffnen neu aufgebaut, damit die Einträge zum aktuellen Zustand passen."""
+        menu = self.more_menu
+        menu.delete(0, "end")
+        menu.add_command(label=tr("Strata beenden") if self.strata_proc else tr("Strata starten"), command=self.toggle_strata)
+        menu.add_command(label=tr("Strata-Startskript wählen…"), command=self.pick_strata_script)
+        menu.add_separator()
+        if self.rpc_proc:
+            menu.add_command(label=tr("RPC: Freigabe beenden ({address})", address=self.rpc_address), command=self.stop_rpc_share)
+        else:
+            menu.add_command(label=tr("RPC: Diesen PC freigeben (rechnet für einen anderen mit)…"), command=self.open_rpc_share)
+        connected = llama_rpc.parse_servers(self.vars["rpc"].get())
+        menu.add_command(label=tr("RPC: Anderen PC einbinden…") + (f"   ({', '.join(connected)})" if connected else ""),
+                         command=self.open_rpc_connect)
+
+    # ---------- RPC ----------
+
+    def open_rpc_share(self):
+        """Fenster zum Freigeben: Adresse im Heimnetz, Port und Cache wählen, dann ggml-rpc-server starten."""
+        exe = llama_rpc.server_exe(self.llama_dir.get())
+        if not exe:
+            messagebox.showerror(tr("RPC"), tr("Im llama.cpp-Ordner fehlt ggml-rpc-server.exe. Ein aktuelles Paket über „Aktualisieren…“ enthält ihn."))
+            return
+        addresses = llama_rpc.lan_addresses()
+        if not addresses:
+            messagebox.showerror(tr("RPC"), tr("Dieser PC hat keine Adresse im Heimnetz. Ist er mit dem Netzwerk verbunden?"))
+            return
+        saved = self.config_data.get("rpc_share", {})
+        window = tk.Toplevel(self)
+        window.title(tr("RPC: Diesen PC freigeben"))
+        window.transient(self)
+        window.resizable(False, False)
+        window.bind("<Escape>", lambda _: window.destroy())
+        frame = ttk.Frame(window, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, wraplength=520, justify="left", text=tr(
+            "Dieser PC stellt seine GPU für einen anderen PC bereit. Dort läuft NoProbLlama mit dem Modell und bindet diesen PC über "
+            "⋯ → Anderen PC einbinden ein. Beide brauchen dieselbe llama.cpp-Version.")).grid(row=0, column=0, columnspan=2, sticky="w")
+        address_var = tk.StringVar(value=saved.get("host") if saved.get("host") in addresses else addresses[0])
+        port_var = tk.StringVar(value=str(saved.get("port", llama_rpc.DEFAULT_PORT)))
+        cache_var = tk.BooleanVar(value=saved.get("cache", True))
+        ttk.Label(frame, text=tr("Adresse im Heimnetz")).grid(row=1, column=0, sticky="w", pady=(12, 2))
+        ttk.Combobox(frame, textvariable=address_var, values=addresses, state="readonly", width=18).grid(row=1, column=1, sticky="w", pady=(12, 2))
+        ttk.Label(frame, text=tr("Port")).grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Entry(frame, textvariable=port_var, width=8).grid(row=2, column=1, sticky="w", pady=2)
+        size = llama_rpc.cache_size() / 1024 ** 3
+        ttk.Checkbutton(frame, variable=cache_var, text=tr(
+            "Gewichte hier zwischenspeichern: Der nächste Start lädt schneller, belegt aber Platz auf der Platte (jetzt {gb:.1f} GB)",
+            gb=size)).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        ttk.Label(frame, wraplength=520, justify="left", style="Warn.TLabel", text=tr(
+            "Der RPC-Server hat keine Anmeldung: Jeder, der ihn erreicht, kann darauf rechnen. Nur im eigenen Heimnetz freigeben. "
+            "Fragt Windows nach der Firewall, den Zugriff nur für private Netzwerke erlauben.")).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
+
+        def share():
+            port = port_var.get().strip()
+            if not port.isdigit() or not 0 < int(port) < 65536:
+                messagebox.showerror(tr("RPC"), tr("Der Port muss eine Zahl zwischen 1 und 65535 sein."), parent=window)
+                return
+            if self.proc and not messagebox.askokcancel(tr("RPC"), tr(
+                    "llama-server läuft noch auf diesem PC. Beide teilen sich den VRAM, der andere PC bekommt dann weniger."), parent=window):
+                return
+            self.config_data["rpc_share"] = {"host": address_var.get(), "port": int(port), "cache": cache_var.get()}
+            self._save_config()
+            window.destroy()
+            self.start_rpc_share(exe, address_var.get(), int(port), cache_var.get())
+
+        ttk.Button(buttons, text=tr("Freigeben"), command=share).pack(side="left")
+        ttk.Button(buttons, text=tr("Abbrechen"), command=window.destroy).pack(side="left", padx=(6, 0))
+
+    def start_rpc_share(self, exe, host, port, cache):
+        if self._port_in_use(host, port):
+            messagebox.showerror(tr("Start nicht möglich"), tr("Port {port} ist bereits belegt. Läuft noch ein anderer Server?", port=port))
+            return
+        try:
+            self.rpc_proc = llama_rpc.start_server(exe, host, port, cache)
+        except OSError as err:
+            self.rpc_proc = None
+            messagebox.showerror(tr("Start fehlgeschlagen"), str(err))
+            return
+        self.rpc_address = f"{host}:{port}"
+        # "CUDA0: NVIDIA GeForce RTX 4070 (12281 MiB, 11106 MiB free)" -> "NVIDIA GeForce RTX 4070 (12281 MiB)"
+        gpu = re.sub(r",\s*\d+ MiB free", "", re.sub(r"^\S+:\s*", "", self.devices[0])) if self.devices else ""
+        try:
+            self.rpc_responder = llama_rpc.Responder({"name": socket.gethostname(), "host": host, "port": port,
+                                                      "build": self.build_number, "gpu": gpu})
+        except OSError as err:  # Ohne Antworten auf die Suche lässt sich die Adresse immer noch von Hand eintragen.
+            self.rpc_responder = None
+            self._log_app(tr("Die Suche im Netz findet diesen PC nicht ({err}). Die Adresse lässt sich von Hand eintragen.", err=err))
+        self._log_app(tr("RPC-Server freigegeben: {address}. Auf dem anderen PC: ⋯ → Anderen PC einbinden.", address=self.rpc_address))
+        self._update_more_button()
+        threading.Thread(target=self._read_rpc, args=(self.rpc_proc,), daemon=True).start()
+
+    def _read_rpc(self, proc):
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line and not line.startswith(("load_backend", "ggml_cuda_init")):
+                self.events.put(("log", "[RPC] " + line))
+        code = proc.wait()
+        self.events.put(lambda: self._on_rpc_exit(proc, code))
+
+    def _on_rpc_exit(self, proc, code):
+        if proc is not self.rpc_proc:
+            return
+        self.rpc_proc = None
+        if self.rpc_responder:
+            self.rpc_responder.close()
+            self.rpc_responder = None
+        self._update_more_button()
+        self._log_app(tr("RPC-Server beendet (Exit-Code {code}).", code=code))
+        self._detect_devices()
+
+    def stop_rpc_share(self):
+        if self.rpc_proc:
+            self._log_app(tr("RPC-Server wird beendet…"))
+            llama_rpc.stop_server(self.rpc_proc)
+
+    def open_rpc_connect(self):
+        """Fenster zum Einbinden: freigegebene PCs im Netz suchen oder die Adresse eintragen, prüfen und ins Feld RPC-Server übernehmen."""
+        if self.rpc_window is not None and self.rpc_window.winfo_exists():
+            self.rpc_window.lift()
+            return
+        self.rpc_window = window = tk.Toplevel(self)
+        window.title(tr("RPC: Anderen PC einbinden"))
+        window.geometry(f"720x420+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 80}")
+        window.minsize(600, 360)
+        window.transient(self)
+        window.bind("<Escape>", lambda _: window.destroy())
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, wraplength=690, justify="left", text=tr(
+            "Auf dem anderen PC: NoProbLlama öffnen und ⋯ → Diesen PC freigeben. Freigegebene PCs im Heimnetz erscheinen hier. "
+            "llama-server verteilt das Modell dann beim nächsten Start auch auf deren GPU.")).pack(anchor="w")
+        columns = {"name": (tr("PC"), 140), "address": (tr("Adresse"), 150), "gpu": (tr("GPU"), 290), "build": (tr("llama.cpp"), 80)}
+        table = ttk.Treeview(frame, columns=list(columns), show="headings", height=6, selectmode="extended")
+        for key, (title, width) in columns.items():
+            table.heading(key, text=title, anchor="w")
+            table.column(key, width=width, anchor="w", stretch=key == "gpu")
+        table.pack(fill="both", expand=True, pady=(8, 6))
+        status = tk.StringVar()
+        entry_var = tk.StringVar(value=", ".join(llama_rpc.parse_servers(self.vars["rpc"].get())))
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        ttk.Label(row, text=tr("Adresse:Port")).pack(side="left")
+        ttk.Entry(row, textvariable=entry_var).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        ttk.Label(frame, textvariable=status, wraplength=690, justify="left").pack(anchor="w", pady=(6, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+        found = {}
+
+        def on_found(results):
+            if not window.winfo_exists():
+                return
+            table.delete(*table.get_children())
+            found.clear()
+            for info in results:
+                entry = f"{info['host']}:{info.get('port', llama_rpc.DEFAULT_PORT)}"
+                name = info.get("name", "") + (tr(" (dieser PC)") if info.get("own") else "")
+                found[entry] = info
+                table.insert("", "end", iid=entry, values=(name, entry, info.get("gpu", ""), info.get("build", "")))
+            status.set(tr("{count} freigegebene PCs gefunden.", count=len(results)) if results else tr(
+                "Kein freigegebener PC gefunden. Läuft dort die Freigabe? Sonst die Adresse von Hand eintragen, "
+                "die Firewall des anderen PCs blockiert eventuell die Suche."))
+
+        def search():
+            status.set(tr("Suche im Heimnetz…"))
+            threading.Thread(target=lambda: self.events.put(lambda r=llama_rpc.discover(): on_found(r)), daemon=True).start()
+
+        def on_select(_):
+            chosen = table.selection()
+            if chosen:
+                entry_var.set(", ".join(chosen))
+                builds = {found[entry].get("build") for entry in chosen if entry in found}
+                other = sorted(build for build in builds if build and self.build_number and build != self.build_number)
+                if other:
+                    status.set(tr("Achtung: Der andere PC nutzt llama.cpp b{other}, dieser b{own}. Beide brauchen dieselbe Version, "
+                                  "sonst lehnt der RPC-Server die Verbindung ab.", other=", b".join(other), own=self.build_number))
+
+        def test():
+            servers = llama_rpc.parse_servers(entry_var.get())
+            if not servers:
+                status.set(tr("Keine Adresse eingetragen."))
+                return
+            status.set(tr("Prüfe {servers}…", servers=", ".join(servers)))
+
+            def work():
+                results = [(server, llama_rpc.check(server)) for server in servers]
+                lines = [tr("{server}: erreichbar", server=server) if error is None else tr("{server}: nicht erreichbar ({error})", server=server, error=error)
+                         for server, error in results]
+                self.events.put(lambda: window.winfo_exists() and status.set("\n".join(lines)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def apply():
+            servers = llama_rpc.parse_servers(entry_var.get())
+            self.vars["rpc"].set(",".join(servers))
+            self._schedule_preview()
+            self._log_app(tr("RPC-Server eingetragen: {servers}. Wirkt beim nächsten Start.", servers=", ".join(servers)) if servers
+                          else tr("RPC-Server entfernt. Wirkt beim nächsten Start."))
+            window.destroy()
+
+        def remove():
+            entry_var.set("")
+            apply()
+
+        table.bind("<<TreeviewSelect>>", on_select)
+        ttk.Button(buttons, text=tr("Neu suchen"), command=search).pack(side="left")
+        ttk.Button(buttons, text=tr("Verbindung prüfen"), command=test).pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text=tr("Schließen"), command=window.destroy).pack(side="right")
+        ttk.Button(buttons, text=tr("Entfernen"), command=remove).pack(side="right", padx=(0, 6))
+        ttk.Button(buttons, text=tr("Übernehmen"), command=apply).pack(side="right", padx=(0, 6))
+        search()
 
     def open_chat(self):
         if self.chat_window and self.chat_window.winfo_exists():
@@ -3521,6 +3763,12 @@ class App(tk.Tk):
             if not messagebox.askokcancel(tr("Beenden"), tr("Strata läuft noch und wird beim Schließen beendet.")):
                 return
             llama_strata.stop(self.strata_proc)
+        if self.rpc_proc:
+            if not messagebox.askokcancel(tr("Beenden"), tr("Dieser PC ist als RPC-Server freigegeben. Die Freigabe endet beim Schließen.")):
+                return
+            llama_rpc.stop_server(self.rpc_proc)
+            if self.rpc_responder:
+                self.rpc_responder.close()
         self._save_config()
         self.after_cancel(self._pump_id)
         self.destroy()

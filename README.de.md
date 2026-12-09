@@ -122,13 +122,25 @@ Eine weitere Sprache fügst du so hinzu: Kopiere `lang/en.json`, nenne die Kopie
 
 Die Testtexte der Messungen bleiben in jeder Sprache gleich, damit die Ergebnisse vergleichbar sind.
 
+## Zweiter PC rechnet mit (RPC)
+
+llama.cpp kann Layer auf die GPU eines anderen PCs im Heimnetz verteilen. Beide PCs brauchen NoProbLlama und dieselbe llama.cpp-Version, die Modelldatei nur der PC, auf dem llama-server läuft.
+
+1. Auf dem PC, der mitrechnet: **⋯ → RPC: Diesen PC freigeben…**, die Adresse im Heimnetz wählen und **Freigeben**. Das startet `ggml-rpc-server` aus dem llama.cpp-Ordner. Fragt Windows nach der Firewall, den Zugriff für private Netzwerke erlauben.
+2. Auf dem PC mit dem Modell: **⋯ → RPC: Anderen PC einbinden…**. Freigegebene PCs erscheinen in der Liste, mit GPU und llama.cpp-Version. Auswählen, **Verbindung prüfen**, **Übernehmen**. Das trägt die Adresse ins Feld **RPC-Server** (`--rpc`) im Reiter GPU & Speicher ein, sie wird mit dem Profil gespeichert.
+3. Server starten. Die fremde GPU heißt dann `RPC0` und lässt sich bei **Geräte** und **Tensor-Split** angeben.
+
+Die Gewichte für die fremde GPU gehen beim Laden über das Netz. Mit dem Häkchen beim Freigeben speichert der andere PC sie unter `%LOCALAPPDATA%\llama.cpp\rpc` zwischen, der nächste Start lädt dann schneller. Jedes Token wandert über das Netz, deshalb lohnt sich ein Netzwerkkabel. Auf einem einzelnen PC über `127.0.0.1` kostete RPC kaum etwas (Hermes 3 8B: 67,5 statt 70 Tok/s).
+
+Der RPC-Server hat keine Anmeldung: Wer ihn erreicht, kann darauf rechnen und Speicher belegen. Er lauscht deshalb nur auf der gewählten Adresse im Heimnetz. Nur im eigenen Netz freigeben.
+
 ## Voraussetzungen
 
 - **Windows.** Getestet mit Windows 11. Das Programm nutzt Windows-Funktionen und läuft deshalb nicht auf anderen Systemen.
 - **Python 3 mit Tkinter.** Getestet mit Python 3.13.
 - **llama.cpp** als [Windows-Release](https://github.com/ggml-org/llama.cpp/releases): bei NVIDIA-Karten mit CUDA-Laufzeit, bei AMD-Karten zum Beispiel als Vulkan-Build. Getestet mit den Builds 12054 und 12323 (CUDA). In neueren Builds können sich Optionen ändern. Mit **Aktualisieren…** neben dem llama.cpp-Ordner lädt das Programm die neueste Version von GitHub, prüft die Prüfsumme und legt sie neben die bisherige, die erhalten bleibt. Die Variante richtet sich nach der Grafikkarte: CUDA für NVIDIA, Vulkan für AMD und Intel, sonst die Version für den Prozessor. Ist schon eine Variante eingestellt, etwa ROCm für eine neuere Radeon-Karte, bleibt es bei ihr.
 - **Modelle** im GGUF-Format.
-- **[Strata](https://github.com/Niko1221/Strata)** (optional): **Strata starten** führt das Startskript aus, das Strata anlegt (`run-<modell>.bat`, beim ersten Klick auswählen, mit **…** daneben ändern). Die Einstellungen bleiben in Stratas eigener Konfiguration, die Ausgabe erscheint im Log, und **Web-UI öffnen** führt zu Stratas Seite. Optimieren und Kontext-Test sind gesperrt, solange Strata läuft, weil es VRAM belegt.
+- **[Strata](https://github.com/Niko1221/Strata)** (optional): **⋯ → Strata starten** führt das Startskript aus, das Strata anlegt (`run-<modell>.bat`, beim ersten Mal auswählen, mit **⋯ → Strata-Startskript wählen…** ändern). Die Einstellungen bleiben in Stratas eigener Konfiguration, die Ausgabe erscheint im Log, und **Web-UI öffnen** führt zu Stratas Seite. Optimieren und Kontext-Test sind gesperrt, solange Strata läuft, weil es VRAM belegt.
 - **whisper.cpp** (optional) zum Diktieren: der [Windows-Release](https://github.com/ggml-org/whisper.cpp/releases), bei NVIDIA-Karten die CUDA-Variante, dazu ein Modell wie `ggml-large-v3-turbo-q8_0.bin`. Erwartet wird `whisper-cli.exe` unter `%LOCALAPPDATA%\Programs\whisper.cpp` und das Modell im Modell-Ordner unter `whisper\`. Getestet mit Build b5454.
 - **matplotlib** (optional) für die Diagramme. Ohne das Paket laufen alle Messungen trotzdem, die Werte stehen dann nur in der Tabelle.
 
@@ -175,6 +187,7 @@ Diese Dateien stehen in der `.gitignore` und landen nicht im Repository.
 | `llama_loop.py` | Loop-Modelle: Reihenfolge des Auslagerns und `-ot`-Ausdruck |
 | `llama_update.py` | llama.cpp-Update von GitHub, passend zur Grafikkarte |
 | `llama_strata.py` | Strata starten und beenden |
+| `llama_rpc.py` | RPC: Server freigeben, andere PCs im Netz finden |
 | `lang/en.json` | Englische Texte |
 
 ## Lizenz

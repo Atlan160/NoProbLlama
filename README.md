@@ -124,13 +124,25 @@ To add another language, copy `lang/en.json`, name the copy after the language c
 
 The test texts of the measurements stay the same in every language, so that results remain comparable.
 
+## A second PC helps compute (RPC)
+
+llama.cpp can spread layers across the GPU of another PC on your home network. Both PCs need NoProbLlama and the same llama.cpp version; only the PC running llama-server needs the model file.
+
+1. On the PC that helps: **⋯ → RPC: Share this PC…**, choose the home network address and click **Share**. This starts `ggml-rpc-server` from the llama.cpp folder. If Windows asks about the firewall, allow access for private networks.
+2. On the PC with the model: **⋯ → RPC: Connect another PC…**. Shared PCs appear in the list, with GPU and llama.cpp version. Select one, **Check connection**, **Apply**. This enters the address in the **RPC servers** field (`--rpc`) on the GPU & memory tab; it is saved with the profile.
+3. Start the server. The other GPU is then called `RPC0` and can be used in **Devices** and **Tensor split**.
+
+The weights for the other GPU travel over the network while loading. With the checkbox when sharing, the other PC caches them under `%LOCALAPPDATA%\llama.cpp\rpc`, so the next start loads faster. Every token travels over the network, so a network cable is worth it. On a single PC via `127.0.0.1`, RPC cost hardly anything (Hermes 3 8B: 67.5 instead of 70 tok/s).
+
+The RPC server has no login: anyone who reaches it can compute on it and allocate memory. It therefore only listens on the chosen home network address. Only share it on your own network.
+
 ## Requirements
 
 - **Windows.** Tested with Windows 11. The program uses Windows functions and therefore does not run on other systems.
 - **Python 3 with Tkinter.** Tested with Python 3.13.
 - **llama.cpp** as a [Windows release](https://github.com/ggml-org/llama.cpp/releases): with the CUDA runtime for NVIDIA cards, for AMD cards as a Vulkan build, for example. Tested with builds 12054 and 12323 (CUDA). Options can change in newer builds. With **Update…** next to the llama.cpp folder, the program downloads the newest build from GitHub, checks its checksum and puts it next to the previous one, which stays. The variant follows the graphics card: CUDA for NVIDIA, Vulkan for AMD and Intel, otherwise the processor-only build. If a variant is already set, such as ROCm for a newer Radeon card, it stays with that one.
 - **Models** in GGUF format.
-- **[Strata](https://github.com/Niko1221/Strata)** (optional): **Start Strata** runs the start script Strata creates (`run-<model>.bat`, chosen on the first click, changed with **…** next to it). The settings stay in Strata's own config, the output shows in the log, and **Open web UI** leads to Strata's page. Optimizing and the context test are locked while Strata runs, because it uses VRAM.
+- **[Strata](https://github.com/Niko1221/Strata)** (optional): **⋯ → Start Strata** runs the start script Strata creates (`run-<model>.bat`, chosen the first time, changed with **⋯ → Choose Strata start script…**). The settings stay in Strata's own config, the output shows in the log, and **Open web UI** leads to Strata's page. Optimizing and the context test are locked while Strata runs, because it uses VRAM.
 - **whisper.cpp** (optional) for dictation: the [Windows release](https://github.com/ggml-org/whisper.cpp/releases), the CUDA variant for NVIDIA cards, plus a model such as `ggml-large-v3-turbo-q8_0.bin`. The program expects `whisper-cli.exe` under `%LOCALAPPDATA%\Programs\whisper.cpp` and the model in the model folder under `whisper\`. Tested with build b5454.
 - **matplotlib** (optional) for the charts. Without the package, all measurements still run, and the values just appear in the table.
 
@@ -177,6 +189,7 @@ These files are listed in `.gitignore` and do not end up in the repository.
 | `llama_loop.py` | Loop models: offload order and `-ot` expression |
 | `llama_update.py` | llama.cpp update from GitHub, matching the graphics card |
 | `llama_strata.py` | Start and stop Strata |
+| `llama_rpc.py` | RPC: share the server, find other PCs on the network |
 | `lang/en.json` | English texts |
 
 ## License

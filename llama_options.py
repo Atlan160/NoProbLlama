@@ -297,6 +297,16 @@ _GPU = [
         "Kommagetrennte Liste von Geräten wie CUDA0.",
         kind="combo", values=("", "none"), default="alle erkannten Geräte", speed=1,
         speed_note="none zwingt alles auf die CPU. Bei einer einzelnen GPU sonst ohne Wirkung."),
+    Opt("rpc", "--rpc", "RPC-Server",
+        "GPUs anderer PCs im Netz, die mitrechnen, z. B. 192.168.1.20:50052. Am einfachsten über ⋯ → Anderen PC einbinden.",
+        "llama-server verteilt die Layer zusätzlich auf die GPU des anderen PCs und schickt deren Gewichte beim Laden über das Netz. "
+        "Auf dem anderen PC muss der RPC-Server laufen (⋯ → Diesen PC freigeben), mit derselben llama.cpp-Version. "
+        "Das Gerät heißt dann RPC0 und lässt sich bei Geräte und Tensor-Split angeben.",
+        speed=2, memory=3,
+        speed_note="Lohnt sich, wenn dadurch mehr vom Modell auf GPUs statt im RAM liegt. Jedes Token wandert über das Netz: "
+                   "Mit Netzwerkkabel kostet das wenig, über WLAN deutlich mehr.",
+        memory_note="Der VRAM des anderen PCs kommt dazu. Die Schätzung unter der Modellauswahl rechnet nur mit der eigenen GPU.",
+        tip="Möglichst per Kabel verbinden. Den RPC-Server nur im eigenen Heimnetz freigeben: Er hat keine Anmeldung."),
     Opt("main_gpu", "-mg", "Haupt-GPU", ONLY_MULTI_GPU,
         "Index der GPU, die Hauptaufgaben übernimmt.",
         pattern=INT, default="0", speed=1, speed_note=ONLY_MULTI_GPU),
