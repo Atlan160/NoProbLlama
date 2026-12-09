@@ -16,6 +16,7 @@ from llama_lang import tr
 CONTEXT_TOLERANCE = 0.95  # So viel vom besten Antworttempo muss eine Kontextgröße halten, damit sie als verlustfrei gilt.
 CONTEXT_PROMPT_TOLERANCE = 0.85
 MOE_TOLERANCE = 0.98  # Innerhalb davon gewinnt der Wert mit weniger VRAM.
+MOE_PROMPT_TOLERANCE = 0.8  # Fast gleich schnelle Punkte, die den Prompt deutlich langsamer einlesen, scheiden aus.
 UB_TOLERANCE = 0.97
 SPEC_NEW_TEXT_TOLERANCE = 0.95  # So viel darf Spekulation bei neuem Text kosten, wenn sie wiederholten Text beschleunigt.
 TIE_TOLERANCE = 0.98
@@ -29,6 +30,7 @@ MOE_CACHE_MIN_MIB = 2048  # Kleinere Caches laden ständig Experten nach und bre
 MOE_CACHE_STEP = 256
 OVERFLOW_PROMPT_SHARE = 0.5  # Ein übergelaufener Server liest den Prompt oft 20-mal langsamer ein.
 CPU_MOE = "cmoe"  # Messpunkt mit allen Experten im RAM, „cmoe+7000“ zusätzlich mit 7000 MiB Experten-Cache.
+NOOP = "-noop"  # „20-noop“: 20 Schichten im RAM, ihre Experten rechnet die CPU selbst (--no-op-offload). Nur bei Loop-Modellen.
 UB_VALUES = ("256", "512", "1024", "2048", "4096")
 UB_MIN = 32  # Läuft schon 256 über, halbiert der Schritt bis hierhin.
 VRAM_MARGIN_MIB = 128  # Reserve beim Hochrechnen mit den Puffergrößen aus dem Log. Was CUDA selbst braucht, steckt schon im Bedarf.
@@ -36,7 +38,7 @@ MOE_CACHE_EXACT_MARGIN_MIB = 384
 KV_VALUES = ("f16", "q8_0", "q4_0")
 SPEC_VALUES = ("none", "ngram-simple", "ngram-mod")
 SPEC_MTP_VALUES = ("draft-mtp", "draft-mtp,ngram-mod")
-MOE_FIELDS = ("cpu_moe", "n_cpu_moe", "moe_cache", "override_tensor")
+MOE_FIELDS = ("cpu_moe", "n_cpu_moe", "moe_cache", "override_tensor", "op_offload")
 PANEL_BACKGROUND = "#fff4d6"
 LIST_BACKGROUND = "#ffffff"
 LIST_SELECTED = "#d9d8d3"
@@ -55,7 +57,8 @@ TEXTS = {
     "range": (tr("Kontextgröße"), "-c", tr("Wähle den Bereich, in dem gemessen werden soll, und wie viele Messpunkte das Programm darin verteilt.")),
     "ncmoe": (tr("MoE-Experten"), "-ncmoe", tr("Rechnet aus einer ersten Messung aus, wie viele Experten höchstens in den VRAM passen, und misst dort. "
                                                "Passt das Modell nicht ganz in den VRAM, wird auch getestet, alle Experten in den RAM zu legen, mit und ohne "
-                                               "Experten-Cache. Der beste Wert wird automatisch gewählt.")),
+                                               "Experten-Cache. Bei Loop-Modellen wird zusätzlich getestet, ob die CPU die Experten im RAM selbst rechnet. "
+                                               "Der beste Wert wird automatisch gewählt.")),
     "threads": (tr("CPU-Threads"), "-t", tr("Misst, mit wie vielen CPU-Threads der Teil des Modells im RAM am schnellsten rechnet. Automatisch bleibt, solange nichts merklich schneller ist.")),
     "ub": (tr("Micro-Batch"), "-ub", tr("Sucht das schnellste Einlesen, ohne dass das Antworttempo leidet. Passt ein MoE-Modell nicht ganz in den VRAM, "
                                         "liegen dabei alle Experten im RAM, damit nichts überläuft. Der beste Wert wird automatisch gewählt.")),
@@ -110,6 +113,9 @@ def best_point(key, points):
         return recommend_context(points)
     if key == "ncmoe":
         fine = [point for point in measured if point["tps"] >= top * MOE_TOLERANCE]
+        top_prompt = max(point.get("prompt_tps") or 0 for point in fine)
+        if top_prompt:  # Ohne Op-Offload antwortet Inkling 2 gleich schnell, liest den Prompt aber nur halb so schnell ein.
+            fine = [point for point in fine if (point.get("prompt_tps") or 0) >= top_prompt * MOE_PROMPT_TOLERANCE]
         # Fast gleich schnell: Der Punkt mit dem wenigsten VRAM lässt Platz für mehr Kontext. Ohne Messwert zählt, wie viel im RAM liegt.
         return min(fine, key=lambda point: (point.get("vram") is None, point.get("vram") or 0, -moe_count(point["value"], 10 ** 6)))
     if key == "ub":
@@ -131,7 +137,13 @@ def moe_plan(center, layers):
 
 def moe_count(value, layers):
     """Zahl der Schichten, deren Experten im RAM liegen. -cmoe legt alle dorthin."""
-    return layers if str(value).startswith(CPU_MOE) else int(value)
+    value = str(value)
+    return layers if value.startswith(CPU_MOE) else int(value.removesuffix(NOOP))
+
+
+def moe_noop(value):
+    """Ob der Messpunkt ohne Op-Offload läuft."""
+    return str(value).endswith(NOOP)
 
 
 def moe_cache_of(value):
@@ -145,13 +157,17 @@ def moe_label(value):
         return tr("alle")
     if value.startswith(CPU_MOE + "+"):
         return tr("alle, Cache {mib} MiB", mib=moe_cache_of(value))
+    if moe_noop(value):
+        return tr("{count}, CPU rechnet", count=moe_count(value, 0))
     return value
 
 
 def moe_sort_key(point):
     """Zahlen aufsteigend, danach -cmoe ohne und mit Cache."""
     value = str(point.get("value", ""))
-    return (0, int(value), 0) if value.isdigit() else (1, 0, moe_cache_of(value))
+    if value.isdigit() or moe_noop(value):
+        return 0, moe_count(value, 0), int(moe_noop(value))
+    return 1, 0, moe_cache_of(value)
 
 
 def moe_values_text(values, info):
@@ -161,6 +177,8 @@ def moe_values_text(values, info):
         return moe_label(CPU_MOE + (f"+{cache}" if cache.isdigit() and int(cache) > 0 else ""))
     if info.get("loop"):
         count = llama_loop.offload_count(info, values.get("override_tensor", ""))
+        if count and values.get("op_offload", "").strip() == "aus":
+            return moe_label(f"{count}{NOOP}")
         return str(count) if count else ""
     return str(values.get("n_cpu_moe", "")).strip()
 
@@ -311,7 +329,35 @@ def moe_next(points, layers, sizes, total, cache_ok, outer=0):
         if cache >= MOE_CACHE_MIN_MIB:
             wanted.append(f"{CPU_MOE}+{cache}")
     fresh = [value for value in dict.fromkeys(str(value) for value in wanted) if value not in tried]
+    if not fresh and outer and exact:
+        fresh = [value for value in moe_noop_next(points, layers, sizes, outer) if value not in tried]
     return fresh[:room]
+
+
+def moe_noop_next(points, layers, sizes, outer):
+    """Messpunkte ohne Op-Offload für Loop-Modelle, deren geloopte Schichten nicht ganz auf die GPU passen. Nur mit Puffergrößen aus dem Log.
+    Mit Op-Offload kopiert llama.cpp die Experten geloopter Schichten im RAM in den Rechenpuffer. Das kostet so viel VRAM wie die Schichten
+    selbst (Caveling 2 bei 171K: 8,3 GB). Ohne Op-Offload rechnet die CPU diese Experten, der Platz geht an Loop-Schichten auf der GPU
+    (Caveling: 24,7 statt 19,3 Token/s). Lange Prompts liest sie dann langsamer ein, deshalb nur, wenn es nötig ist."""
+    if any(str(point["value"]).isdigit() and int(point["value"]) <= outer and point.get("tps") and not point.get("overflow") for point in points):
+        return []  # Die geloopten Schichten passen ganz auf die GPU, es entstehen keine Kopien.
+    tried = {str(point["value"]) for point in points}
+    base_value = f"{layers}{NOOP}"
+    if base_value not in tried:
+        return [base_value]
+    known = [point for point in points if moe_noop(point["value"]) and point.get("tps") and point.get("vram_need") and point.get("vram_free")]
+    safe = [point for point in known if not point.get("overflow")]
+    if not safe:
+        return []  # Selbst mit allen Experten im RAM und ohne Kopien passt es nicht.
+    base = min(safe, key=lambda point: moe_count(point["value"], layers))
+    limit = min(point["vram_free"] for point in known) - VRAM_MARGIN_MIB
+    fit = moe_fit_count(moe_count(base["value"], layers), base["vram_need"], limit, sizes)
+    if fit <= outer:  # Ohne geloopte Schichten im RAM gibt es nichts zu kopieren, dann mit Op-Offload.
+        return [str(outer)]
+    over = [moe_count(point["value"], layers) for point in known if point.get("overflow")]
+    if fit in over:
+        fit = max(over) + 1
+    return [f"{count}{NOOP}" for count in dict.fromkeys((fit, fit + 1)) if count <= layers]
 
 
 def ub_more(points):
@@ -321,9 +367,27 @@ def ub_more(points):
     if not tried or tried[0] <= UB_MIN:
         return []
     smallest = next(point for point in points if str(point["value"]) == str(tried[0]))
-    if smallest.get("overflow") or not smallest.get("tps"):
-        return [str(tried[0] // 2)]
-    return []
+    if not smallest.get("overflow") and smallest.get("tps"):
+        return []
+    if smallest.get("tps") and not ub_can_fit(points, smallest):
+        return []
+    return [str(tried[0] // 2)]
+
+
+def ub_can_fit(points, smallest):
+    """Ob ein kleinerer Micro-Batch den Überlauf beheben könnte. Nur mit Puffergrößen aus dem Log, sonst wird weiter halbiert.
+    Der Bedarf sinkt mit dem Micro-Batch nur um den Rechenpuffer. Reicht selbst UB_MIN nach der gemessenen Steigung nicht, liegt der
+    Überlauf an Gewichten, KV-Cache oder kopierten Experten (Caveling 2 bei 171K: 17,8 GB bei 256, 17,3 GB bei 32, frei 11,4 GB)."""
+    need, free = smallest.get("vram_need"), smallest.get("vram_free")
+    if not need or not free:
+        return True
+    value = int(smallest["value"])
+    larger = [point for point in points if str(point["value"]).isdigit() and int(point["value"]) > value and point.get("vram_need")]
+    if not larger:
+        return True
+    nearest = min(larger, key=lambda point: int(point["value"]))
+    slope = max(0.0, (nearest["vram_need"] - need) / (int(nearest["value"]) - value))
+    return need - slope * (value - UB_MIN) <= free - VRAM_MARGIN_MIB
 
 
 def moe_more(points, layers):
@@ -932,8 +996,8 @@ class OptimizeWindow(tk.Toplevel):
         value = str(value)
         if value.startswith(CPU_MOE):
             cache = moe_cache_of(value)
-            return {"ngl": "all", "cpu_moe": "1", "n_cpu_moe": "", "override_tensor": "", "moe_cache": str(cache) if cache else ""}
-        return {**self.app.optimize_moe_fields(int(value)), "moe_cache": ""}
+            return {"ngl": "all", "cpu_moe": "1", "n_cpu_moe": "", "override_tensor": "", "moe_cache": str(cache) if cache else "", "op_offload": ""}
+        return {**self.app.optimize_moe_fields(moe_count(value, 0)), "moe_cache": "", "op_offload": "aus" if moe_noop(value) else ""}
 
     def _ub_cpu_point(self):
         """Der gewählte Punkt des Micro-Batch-Schritts, wenn er mit allen Experten im RAM gemessen wurde. Als Punkt „alle“ für den MoE-Schritt."""
@@ -954,8 +1018,9 @@ class OptimizeWindow(tk.Toplevel):
         """Markiert übergelaufene Punkte und liefert die nächsten Messpunkte des MoE-Schritts."""
         total = self.app.optimize_vram_total()
         mark_overflow(step["points"], total)
-        return moe_next(step["points"], self.info["expert_layers"], moe_layer_sizes(self.info), total, self.app.optimize_single_gpu(),
-                        moe_outer_count(self.info))
+        # Kein Experten-Cache bei Loop-Modellen: Caveling 2 lief mit 1792 MiB Cache langsamer als ohne (13,2 statt 18,3 Token/s).
+        cache_ok = self.app.optimize_single_gpu() and not self.info.get("loop")
+        return moe_next(step["points"], self.info["expert_layers"], moe_layer_sizes(self.info), total, cache_ok, moe_outer_count(self.info))
 
     def _moe_settings(self, settings, context):
         """Ohne eigene MoE-Felder bekommt jede Kontextgröße die passende Verteilung, sonst würde --fit das Modell ausbremsen."""
@@ -1086,8 +1151,8 @@ class OptimizeWindow(tk.Toplevel):
             point["value"] = str(value)
             point["label"] = (llama_plot.compact_tokens(int(value)) if target["key"] in SWEEP_STEPS else moe_label(value) if target["key"] == "ncmoe"
                               else tr(str(value)))
-            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache", "threads", "ubatch", "batch",
-                                                                         "spec_type", "cache_k", "cache_v")}
+            point["settings"] = {key: settings.get(key, "") for key in ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache", "op_offload", "threads",
+                                                                         "ubatch", "batch", "spec_type", "cache_k", "cache_v")}
             point["seconds"] = round(time.perf_counter() - started, 1)
             self.app.events.put(lambda p=point, at=position, into=target: self._on_point(into, p, at))
         self.app.events.put(lambda: self._on_measured(step, cancel.is_set()))
@@ -1207,7 +1272,7 @@ class OptimizeWindow(tk.Toplevel):
 
     @staticmethod
     def _fields(key):
-        return {"ncmoe": ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
+        return {"ncmoe": ("ngl", "cpu_moe", "n_cpu_moe", "override_tensor", "moe_cache", "op_offload"), "threads": ("threads",), "ub": ("ubatch", "batch"), "spec": ("spec_type",), "ctk": ("cache_k",), "ctv": ("cache_v",)}.get(key, ())
 
     def _await_choice(self, step, best):
         """Bei den Kontextgrößen ist die Empfehlung vorgewählt. Bei KV-Typen bleibt der bisherige Wert, weil sie die Qualität berühren."""
