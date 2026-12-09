@@ -26,6 +26,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import llama_lang
 import llama_history
+import llama_kvq
 import llama_loop
 import llama_plot
 import llama_strata
@@ -522,6 +523,7 @@ def read_gguf_info(path):
         "chat_template": template if isinstance(template, str) else "",
         "missing_parts": max(0, int(split.group(1)) - len(parts)) if split else 0,
         "embedding": whole_number(value("embedding_length")) or 0,
+        "vocab": whole_number(value("vocab_size")) or 0,
         "basename": meta.get("general.basename") if isinstance(meta.get("general.basename"), str) else "",
     }
 
@@ -2896,6 +2898,20 @@ class App(tk.Tk):
     @staticmethod
     def optimize_command(exe, model, values):
         return subprocess.list2cmdline(build_args(exe, model, values))
+
+    @staticmethod
+    def optimize_kvq_args(exe, model, values):
+        """Befehl für llama-perplexity mit derselben Verteilung wie der Server. Server-, Sampling- und Spekulationsfelder fallen weg,
+        die kennt llama-perplexity nicht. Flash Attention ist an, ohne sie lässt sich V nicht quantisieren."""
+        kept = {key: values.get(key, "") for key in llama_kvq.MODEL_KEYS}
+        kept["flash_attn"] = "on"
+        return build_args(exe, model, kept)
+
+    def optimize_kv_mib(self, values):
+        """Geschätzter KV-Cache in MiB für diese Einstellungen, für die Spalte „KV-Cache“ im Qualitätstest."""
+        if not self.model_info:
+            return None
+        return estimate_vram(self.model_info, values, self.vram_free or 0).get("kv")
 
     def profile_exists(self, name):
         return name in self.config_data.get("profiles", {})

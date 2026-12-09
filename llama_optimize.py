@@ -3,12 +3,14 @@
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import llama_kvq
 import llama_loop
 import llama_plot
 from llama_lang import tr
@@ -64,8 +66,12 @@ TEXTS = {
                                         "liegen dabei alle Experten im RAM, damit nichts überläuft. Der beste Wert wird automatisch gewählt.")),
     "spec": (tr("Spekulation"), "--spec-type", tr("Misst neuen und wiederholten Text. Gewählt wird das Schnellste bei wiederholtem Text, das neuen Text höchstens 5 % kostet.")),
     "gate": (tr("Qualität"), "", ""),
-    "ctk": (tr("KV-Cache K"), "-ctk", tr("Kann die Qualität beeinflussen. Wähle den Typ, den du nutzen möchtest.")),
-    "ctv": (tr("KV-Cache V"), "-ctv", tr("Kann die Qualität beeinflussen. Wähle den Typ, den du nutzen möchtest.")),
+    "kvq": (tr("KV-Qualität"), "-ctk / -ctv", tr("Prüft, wie stark kleinere KV-Cache-Typen die Antworten verändern und wie viel VRAM sie sparen. "
+                                                 "Um das Tempo geht es hier nicht.")),
+    "ctk": (tr("KV-Cache K"), "-ctk", tr("Kann die Qualität beeinflussen. Wähle den Typ, den du nutzen möchtest. Neben jedem Wert steht die Bewertung "
+                                         "aus dem Schritt KV-Qualität, falls du ihn gemessen hast.")),
+    "ctv": (tr("KV-Cache V"), "-ctv", tr("Kann die Qualität beeinflussen. Wähle den Typ, den du nutzen möchtest. Neben jedem Wert steht die Bewertung "
+                                         "aus dem Schritt KV-Qualität, falls du ihn gemessen hast.")),
     "result": (tr("Ergebnis"), "-c", tr("Misst alle Kontextgrößen mit den gewählten Einstellungen und vergleicht sie mit der Messung vom Anfang. Wähle rechts die Größe, die du nutzen möchtest.")),
 }
 MEANINGS = {
@@ -75,11 +81,18 @@ MEANINGS = {
     "ub": tr("Wie viel Text auf einmal eingelesen wird. Größer liest lange Eingaben schneller, braucht aber mehr VRAM."),
     "spec": tr("Rät die nächsten Wörter voraus, das Modell prüft sie nur noch. Beschleunigt vor allem Text, der sich wiederholt, etwa Code."),
     "gate": tr("Freiwillig: Die folgenden Einstellungen können die Antworten verändern."),
+    "kvq": tr("Wie stark ein kleinerer KV-Cache die Antworten verändert und wie viel VRAM er spart."),
     "ctk": tr("Wie genau der Kontext gespeichert wird, Teil K. Ungenauer spart VRAM, kann aber die Antworten verschlechtern."),
-    "ctv": tr("Wie genau der Kontext gespeichert wird, Teil V. Wirkt stärker auf die Antworten als Teil K."),
+    "ctv": tr("Wie genau der Kontext gespeichert wird, Teil V. Ungenauer spart VRAM, kann aber die Antworten verschlechtern."),
     "result": tr("Misst noch einmal mit allen gewählten Einstellungen und zeigt, was sich gegenüber dem Anfang verbessert hat."),
 }
-QUALITY_STEPS = ("ctk", "ctv")
+KVQ_LEVELS = {  # Stufe: (Kurztext, Farbe, Erklärung)
+    "noise": (tr("wie Rauschen"), "#1b7f3b", tr("Weicht nicht stärker ab als bloßes Runden mit bf16. Unbedenklich.")),
+    "small": (tr("gering"), "#5c7f1b", tr("Etwas mehr als Rauschen. Im Alltag kaum zu merken, eher bei sehr langen Texten.")),
+    "visible": (tr("spürbar möglich"), "#b35900", tr("Klar mehr als Rauschen. Bei Code, Zahlen und Fakten können häufiger Fehler auftreten.")),
+    "strong": (tr("deutlich"), "#b3261e", tr("Das Modell rechnet merklich anders. Nur sinnvoll, wenn der gewünschte Kontext sonst nicht in den VRAM passt.")),
+}
+QUALITY_STEPS = ("kvq", "ctk", "ctv")
 STEP_ORDER = ("context", "ub", "ncmoe", "threads", "spec", "gate", "result")
 SWEEP_STEPS = ("context", "result")
 CHOICE_STEPS = ("context", "ctk", "ctv", "result")
@@ -506,6 +519,7 @@ class OptimizeWindow(tk.Toplevel):
         self.final_changed = False
         self.final_backup = None
         self.range = None
+        self.kvq_proc = None
         self.range_default = app.optimize_range_default(self.current)
         self.title(tr("Modell optimieren: {stem}", stem=model.stem))
         self.geometry(f"{min(WINDOW_WIDTH, self.winfo_screenwidth() - 40)}x{min(WINDOW_HEIGHT, self.winfo_screenheight() - 80)}")  # So breit, dass die Balkenbeschriftungen lesbar sind.
@@ -532,7 +546,7 @@ class OptimizeWindow(tk.Toplevel):
         self.current.update(report.get("current") or {})
         self.stamp = report.get("time") or self.stamp
         self.saved_profile = report.get("profile") or ""
-        later = any(key in saved for key in ("ctk", "ctv", "c", "final", "result"))
+        later = any(key in saved for key in ("kvq", "ctk", "ctv", "c", "final", "result"))
         for key in STEP_ORDER[:-1] + QUALITY_STEPS + ("result",):
             if key == "ncmoe" and not self.info.get("experts"):
                 continue
@@ -547,7 +561,7 @@ class OptimizeWindow(tk.Toplevel):
             step = self._new_step(key)
             data = saved.get(key)
             if data:
-                step.update({name: data[name] for name in ("points", "selected", "done", "skipped", "image") if name in data})
+                step.update({name: data[name] for name in ("points", "selected", "done", "skipped", "image", "with_q4", "error") if name in data})
             elif key == "gate" and later:  # Der Qualitätsschritt hat selbst keine Messwerte und steht in älteren Läufen nicht in der Datei.
                 step["done"] = True
                 step["skipped"] = not any(name in saved for name in QUALITY_STEPS)
@@ -615,6 +629,7 @@ class OptimizeWindow(tk.Toplevel):
         self._build_range_page()
         self._build_measure_page()
         self._build_gate_page()
+        self._build_kvq_page()
         self._build_finish(main)
 
         status = ttk.Frame(main)
@@ -639,6 +654,8 @@ class OptimizeWindow(tk.Toplevel):
         self.final_note_label.configure(wraplength=wrap)
         self.gate_warning.configure(wraplength=wrap - 30)
         self.range_note.configure(wraplength=wrap)
+        for label in self.kvq_wrapped:
+            label.configure(wraplength=wrap - 30)
 
     def _build_range_page(self):
         self.range_page = page = ttk.Frame(self.body)
@@ -747,19 +764,84 @@ class OptimizeWindow(tk.Toplevel):
     def _build_gate_page(self):
         self.gate_page = page = ttk.Frame(self.body)
         self.gate_warning = warning = tk.Label(page, background=PANEL_BACKGROUND, justify="left", anchor="w", wraplength=640, padx=12, pady=10, font=("Segoe UI", 10),
-                                               text=tr("Achtung: Die nächsten Parameter können die Qualität der Antworten beeinflussen. Kleinere KV-Cache-Typen sparen VRAM, speichern "
-                                "den Kontext aber ungenauer. Die Messung zeigt nur das "
-                                "Tempo, nicht die Qualität. Prüfe das Ergebnis deshalb mit deinen eigenen Aufgaben."))
+                                               text=tr("Achtung: Die folgenden Einstellungen können die Antworten verändern. Ein kleinerer KV-Cache-Typ speichert den "
+                                "Kontext ungenauer, belegt dafür aber weniger VRAM. Den frei gewordenen VRAM kannst du für mehr Kontext nutzen, oder mehr "
+                                "vom Modell passt auf die Grafikkarte, was schneller ist. Der Schritt KV-Qualität zeigt, wie stark sich die Typen bei "
+                                "diesem Modell auswirken und wie viel VRAM du sparst. Die Schritte für K und V messen danach nur das Tempo."))
         warning.pack(fill="x")
         ttk.Label(page, text=tr("Was soll gemessen werden?"), style="Head.TLabel").pack(anchor="w", pady=(12, 4))
         self.gate_vars = {}
-        for key, text in (("ctk", tr("-ctk: KV-Cache-Typ K")), ("ctv", tr("-ctv: KV-Cache-Typ V"))):
+        for key, text in (("kvq", tr("KV-Qualität: Wie stark verändern q8_0 und q4_0 die Antworten? (empfohlen, dauert etwa 10 bis 25 Minuten)")),
+                          ("ctk", tr("-ctk: Tempo mit KV-Cache-Typ K")), ("ctv", tr("-ctv: Tempo mit KV-Cache-Typ V"))):
             self.gate_vars[key] = tk.BooleanVar(value=True)
             ttk.Checkbutton(page, text=text, variable=self.gate_vars[key]).pack(anchor="w", pady=2)
+            if key == "kvq":  # Gehört zur KV-Qualität, deshalb eingerückt direkt darunter.
+                self.kvq_q4_var = tk.BooleanVar(value=True)
+                ttk.Checkbutton(page, text=tr("Auch q4_0 prüfen (drei Durchgänge mehr)"),
+                                variable=self.kvq_q4_var).pack(anchor="w", padx=(22, 0), pady=2)
         row = ttk.Frame(page)
         row.pack(anchor="w", pady=(12, 0))
         ttk.Button(row, text=tr("Ausgewählte messen"), style="Big.TButton", command=self._gate_measure).pack(side="left")
         ttk.Button(row, text=tr("Überspringen"), style="Big.TButton", command=self._gate_skip).pack(side="left", padx=(6, 0))
+
+    def _build_kvq_page(self):
+        """Seite des Schritts KV-Qualität: Erklärung, Tabelle mit Bewertung, Empfehlung und wie man die Zahlen liest."""
+        self.kvq_page = page = ttk.Frame(self.body)
+        page.columnconfigure(0, weight=1)
+        self.kvq_wrapped = []
+        intro = tk.Label(page, background=PANEL_BACKGROUND, justify="left", anchor="w", wraplength=900, padx=12, pady=10, font=("Segoe UI", 10), text=tr(
+            "Warum ein kleinerer KV-Cache? Im KV-Cache liegt der Kontext, und er belegt VRAM. Mit q8_0 braucht er etwa halb so viel Platz wie mit f16, "
+            "mit q4_0 etwa ein Viertel. Am Tempo selbst ändert das kaum etwas, das zeigen auch die Schritte für K und V. Der Gewinn ist der frei "
+            "gewordene VRAM: Du kannst einen größeren Kontext einstellen, oder mehr vom Modell passt auf die Grafikkarte. Bei MoE-Modellen sind das "
+            "zusätzliche Experten, und dann antwortet das Modell oft deutlich schneller.\n\n"
+            "So funktioniert der Test: Das Modell liest einen festen Text mit {chunks} Abschnitten zu je {context} Tokens. Er stammt aus der Anleitung "
+            "und dem Code dieses Programms, enthält also Deutsch, Englisch und Python. Im ersten Durchgang stehen K und V auf f16, das ist die volle "
+            "Genauigkeit. Dabei wird für jedes Token festgehalten, wie wahrscheinlich das Modell jedes mögliche nächste Token findet. Danach liest es "
+            "denselben Text mit den anderen Cache-Typen, und die Wahrscheinlichkeiten werden mit dem ersten Durchgang verglichen.\n\n"
+            "Das Ergebnis ist die KL-Divergenz: 0 heißt identisch, größere Werte bedeuten mehr Abweichung. Als Maßstab dient bf16. Es quantisiert nicht, "
+            "sondern rundet nur etwas gröber als f16. Weicht ein Typ nicht stärker ab als bf16, verändert er die Antworten nicht mehr als gewöhnliches "
+            "Rechenrauschen.",
+            chunks=llama_kvq.CHUNKS, context=llama_plot.format_number(llama_kvq.CONTEXT, 0)))
+        intro.grid(row=0, column=0, sticky="ew")
+        self.kvq_wrapped.append(intro)
+        columns = {"variant": (tr("K / V"), 130), "kv": (tr("KV-Cache MiB"), 100), "saved": (tr("spart MiB"), 80), "kld": (tr("KL-Divergenz"), 110),
+                   "kld99": (tr("99 % darunter"), 100), "top": (tr("gleiches Top-Token"), 130), "verdict": (tr("Bewertung"), 150), "time": (tr("Dauer s"), 70)}
+        frame = ttk.Frame(page)
+        frame.grid(row=1, column=0, sticky="w", pady=(10, 0))
+        self.kvq_table = ttk.Treeview(frame, columns=list(columns), show="headings", selectmode="none", height=9)
+        for key, (title, width) in columns.items():
+            self.kvq_table.heading(key, text=title)
+            self.kvq_table.column(key, width=width, anchor="center", stretch=False)
+        self.kvq_table.pack(side="left", anchor="n")
+        for name, (_text, color, _long) in KVQ_LEVELS.items():
+            self.kvq_table.tag_configure(name, foreground=color)
+        # Die Stufen stehen neben der Tabelle, in derselben Farbe wie dort. Darunter wäre die Seite für kleinere Bildschirme zu hoch.
+        legend = ttk.Frame(frame)
+        legend.pack(side="left", anchor="n", padx=(14, 0))
+        ttk.Label(legend, text=tr("Bewertung"), style="Head.TLabel").pack(anchor="w")
+        for text, color, long in KVQ_LEVELS.values():
+            ttk.Label(legend, text=text, foreground=color, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(4, 0))
+            ttk.Label(legend, text=long, wraplength=300, justify="left").pack(anchor="w")
+        self.kvq_table.tag_configure("best", font=("Segoe UI", 9, "bold"))
+        self.kvq_result_var = tk.StringVar()
+        result = ttk.Label(page, textvariable=self.kvq_result_var, justify="left", font=("Segoe UI", 10, "bold"), wraplength=900)
+        result.grid(row=2, column=0, sticky="w", pady=(10, 0))
+        self.kvq_wrapped.append(result)
+        how = ttk.Label(page, justify="left", wraplength=900, text=tr(
+            "So liest du die Tabelle:\n"
+            "•  KL-Divergenz: die durchschnittliche Abweichung über alle Tokens. Vergleiche sie nur innerhalb eines Modells.\n"
+            "•  99 % darunter: Bei 99 von 100 Tokens ist die Abweichung kleiner. Der Wert zeigt seltene, aber große Ausreißer.\n"
+            "•  gleiches Top-Token: Wie oft das wahrscheinlichste nächste Token dasselbe bleibt wie mit f16. Auch bf16 kommt nicht auf 100 %. "
+            "Meist sind das Stellen, an denen zwei Wörter fast gleich wahrscheinlich sind.\n"
+            "•  KV-Cache und spart: geschätzt für die gewählte Kontextgröße.\n"
+            "So nutzt du den gesparten VRAM: Stelle die gewählten Typen im Hauptfenster ein und starte „Modell optimieren“ noch einmal. Dann rechnen "
+            "Kontextgröße und Experten-Verteilung mit dem kleineren Cache, und du siehst, wie viel schneller es wird oder wie viel mehr Kontext passt.\n"
+            "Grenzen: Geprüft wird ein fester Text mit {context} Tokens. In viel längeren Gesprächen können sich kleine Fehler stärker aufsummieren. "
+            "Deine eigenen Aufgaben ersetzt der Test nicht. Er zeigt aber verlässlich, ob ein Typ für dieses Modell grundsätzlich unbedenklich ist. "
+            "Die Werte stehen auch in kv_qualitaet.txt im Ordner der Diagramme.",
+            context=llama_plot.format_number(llama_kvq.CONTEXT, 0)))
+        how.grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.kvq_wrapped.append(how)
 
     def _build_finish(self, main):
         """Hinweis, Startbefehl und Profil unter dem fertigen Ergebnis."""
@@ -827,7 +909,7 @@ class OptimizeWindow(tk.Toplevel):
             self._show(step)
 
     def _show_page(self, page):
-        for candidate in (self.range_page, self.measure_page, self.gate_page):
+        for candidate in (self.range_page, self.measure_page, self.gate_page, self.kvq_page):
             if candidate is page:
                 candidate.grid(row=0, column=0, sticky="nsew")
             else:
@@ -858,6 +940,10 @@ class OptimizeWindow(tk.Toplevel):
             self.explain_var.set(tr("Dieser Teil ist freiwillig."))
             self._show_page(self.gate_page)
             return
+        if step["key"] == "kvq":
+            self._show_page(self.kvq_page)
+            self._fill_kvq(step)
+            return
         if step["key"] == "result" and step.get("sweep", {}).get("baseline"):
             self.explain_var.set(tr("Gestrichelt: die Messung vom Anfang mit den Ausgangswerten. Durchgezogen: mit den gewählten Einstellungen. "
                                     "Wähle rechts die Kontextgröße, die du nutzen möchtest."))
@@ -877,7 +963,7 @@ class OptimizeWindow(tk.Toplevel):
         for column, title in enumerate((tr("Parameter"), tr("Vorher"), tr("Gewählt"))):
             ttk.Label(self.params, text=title, style="Head.TLabel").grid(row=0, column=column, sticky="w", padx=(0, 14), pady=(0, 4))
         rows = [("-c", "ctx_size")] + [(other["flag"], self._start_value(other["key"])) for other in self.steps
-                                       if other["points"] and other["key"] not in ("context", "gate", "result")]
+                                       if other["points"] and other["key"] not in ("context", "gate", "kvq", "result")]
         for number, (flag, name) in enumerate(rows, start=1):
             if name == "n_cpu_moe":  # Das Ergebnis kann auch -cmoe mit Cache sein, das steht in anderen Feldern.
                 flag = tr("MoE-Experten")
@@ -907,6 +993,10 @@ class OptimizeWindow(tk.Toplevel):
             button.pack_forget()
             return
         button.pack(side="right")
+        if step["key"] == "kvq":  # Kein Wert zu wählen: Nach dem Lesen geht es zu den Tempo-Schritten.
+            ready = step["done"] and not self.running and not self.aborted
+            button.configure(text=tr("Weiter"), state="normal" if ready else "disabled")
+            return
         waiting = step["key"] in CHOICE_STEPS and step["done"] and not self.running and not self.aborted
         best = best_point(step["key"], step["points"]) if waiting else None
         if best:
@@ -922,8 +1012,10 @@ class OptimizeWindow(tk.Toplevel):
         for index, point in enumerate(step["points"]):
             tags = ("best",) if point is best else ()
             star = "★ " if point is best else ""
+            quality = self._kvq_verdict(step["key"], point.get("value"))
             self.table.insert("", "end", iid=str(index), tags=tags, values=(
-                star + str(point.get("label", point.get("value", ""))), point.get("prompt_tps", ""), point.get("tps", ""), point.get("repeat_tps", ""),
+                star + str(point.get("label", point.get("value", ""))) + (f" · {quality}" if quality else ""),
+                point.get("prompt_tps", ""), point.get("tps", ""), point.get("repeat_tps", ""),
                 point.get("vram") or "", phase_text(point.get("phases")), point.get("state", "")))
         selected = next((index for index, point in enumerate(step["points"]) if str(point.get("value")) == str(step["selected"])), None)
         if selected is not None:
@@ -1076,6 +1168,9 @@ class OptimizeWindow(tk.Toplevel):
             self.status_var.set(tr("Wähle, was gemessen werden soll, oder überspringe den Schritt."))
             self._show(step)
             return
+        if step["key"] == "kvq":
+            self._kvq_start(step)
+            return
         if step["key"] == "threads" and not self.threads_var.get():
             step.update(done=True, skipped=True)
             self.app._log_app(tr("Optimieren: -t übersprungen, der Schritt ist abgewählt."))
@@ -1197,6 +1292,8 @@ class OptimizeWindow(tk.Toplevel):
         if step["key"] in SWEEP_STEPS:
             step["sweep"]["complete"] = len(step["points"]) >= len(step["sweep"]["contexts"])
             self.app._store_sweep(step["sweep"])
+        elif step["key"] == "kvq":
+            self._save_kvq_text(step)
         else:
             self._save_image(step)
         self._save_report()
@@ -1299,7 +1396,8 @@ class OptimizeWindow(tk.Toplevel):
         """Eine Zeile wählt den Wert. Im aktuellen Schritt gilt er beim Weitergehen, in einem früheren sofort."""
         step = self.shown
         picked = self.table.selection()
-        if not picked or step is None or step["key"] == "gate" or not step["done"]:
+        # Die Tabelle gehört zur Messseite. Steht gerade die KV-Qualität im Fenster, kommt die Auswahl von einem anderen Schritt.
+        if not picked or step is None or step["key"] in ("gate", "kvq") or not step["done"]:
             return
         point = step["points"][int(picked[0])]
         if str(point.get("value")) == str(step["selected"]):
@@ -1327,6 +1425,9 @@ class OptimizeWindow(tk.Toplevel):
             return
         if self.shown is not step:
             self._open_step(step)
+            return
+        if step["key"] == "kvq" and step["done"] and not self.running:
+            self._go_on(step)
             return
         if self.running or step["key"] not in CHOICE_STEPS:
             return
@@ -1417,6 +1518,8 @@ class OptimizeWindow(tk.Toplevel):
         position = self.steps.index(gate) + 1
         for offset, key in enumerate(chosen):
             step = self._new_step(key)
+            if key == "kvq":
+                step["with_q4"] = self.kvq_q4_var.get()
             step["image"] = str(self.folder / f"{position + offset + 1:02d}_{key}.png")
             self.steps.insert(position + offset, step)
         self.steps[-1]["image"] = str(self.folder / f"{len(self.steps):02d}_result.png")
@@ -1426,6 +1529,253 @@ class OptimizeWindow(tk.Toplevel):
         gate = self.step
         gate["done"] = gate["skipped"] = True
         self._go_on(gate)
+
+    # ---------- KV-Qualität ----------
+
+    def _kvq_skip(self, step, text):
+        step.update(done=True, skipped=True, error=text)
+        self.app._log_app(tr("Optimieren: KV-Qualität übersprungen. {text}", text=text))
+        self.status_var.set(text)
+        self._persist(step)
+        self._show(step)
+        self._update_nav()
+
+    def _kvq_start(self, step):
+        """Startet die Läufe mit llama-perplexity: erst die Referenz f16/f16, dann jeden anderen Typ gegen sie."""
+        exe = llama_kvq.perplexity_exe(self.exe)
+        if exe is None:
+            self._kvq_skip(step, tr("Im llama.cpp-Ordner fehlt llama-perplexity.exe. Ein vollständiges Paket über „Aktualisieren…“ bringt es mit."))
+            return
+        temp = Path(tempfile.gettempdir())
+        short = llama_kvq.disk_problem(temp, self.info.get("vocab"))
+        if short:
+            need, free = short
+            self._kvq_skip(step, tr("Auf dem Laufwerk von {folder} ist zu wenig Platz für die Vergleichsdatei. Nötig sind etwa {need} GB, frei sind {free} GB.",
+                                    folder=temp, need=llama_plot.format_number(need / 1024 ** 3, 1), free=llama_plot.format_number(free / 1024 ** 3, 1)))
+            return
+        plan = llama_kvq.variants(step.get("with_q4", True))
+        kv = {pair: self.app.optimize_kv_mib({**self.current, "cache_k": pair[0], "cache_v": pair[1]}) for pair in plan}
+        base_args = self.app.optimize_kvq_args(exe, self.model, self.current)
+        fit_off = any(str(self.current.get(key, "")).strip() for key in llama_kvq.PLACEMENT_KEYS)
+        text = llama_kvq.write_text(Path(__file__).resolve().parent)
+        base_file = temp / "noprobllama_kv_referenz.bin"
+        step.update(points=[], done=False, skipped=False, error="")
+        self.running = True
+        self.cancel = threading.Event()
+        self.measure_total = len(plan)
+        self.bar.configure(value=0, maximum=len(plan))
+        self.abort_button.configure(text=tr("Abbrechen"))
+        self._show(step)
+        self.app._log_app(tr("Optimieren: KV-Qualität, {count} Durchgänge mit llama-perplexity bei {context} Tokens Kontext.",
+                             count=len(plan), context=llama_plot.format_number(llama_kvq.CONTEXT, 0)))
+        threading.Thread(target=self._kvq_worker, args=(step, plan, kv, base_args, text, base_file, fit_off, self.cancel), daemon=True).start()
+
+    def _kvq_set_proc(self, process):
+        self.kvq_proc = process
+
+    def _kvq_worker(self, step, plan, kv, base_args, text, base_file, fit_off, cancel):
+        error = ""
+        try:
+            for index, (cache_k, cache_v) in enumerate(plan):
+                if cancel.is_set():
+                    break
+                self.app.events.put(lambda at=index + 1, k=cache_k, v=cache_v: self._kvq_status(step, at, k, v))
+                started = time.perf_counter()
+                reference = index == 0
+                outcome = llama_kvq.run(llama_kvq.run_args(base_args, text, cache_k, cache_v, base_file, not reference, fit_off), cancel, self._kvq_set_proc)
+                if outcome is None:
+                    break
+                output, code = outcome
+                point = {"k": cache_k, "v": cache_v, "value": f"{cache_k}/{cache_v}", "kv_mib": kv.get((cache_k, cache_v)),
+                         "seconds": llama_kvq.elapsed_since(started), **llama_kvq.parse(output)}
+                if reference:
+                    point["kld"] = 0.0
+                    if code != 0 or point.get("ppl") is None:
+                        error = llama_kvq.error_line(output)
+                        break
+                elif point.get("kld") is None:
+                    point["error"] = llama_kvq.error_line(output)
+                self.app.events.put(lambda p=point, at=index + 1: self._kvq_point(step, p, at))
+        except OSError as err:
+            error = str(err)
+        finally:
+            try:
+                base_file.unlink(missing_ok=True)  # Mehrere GB, nur für diesen Vergleich nötig.
+            except OSError:
+                pass
+        self.app.events.put(lambda: self._kvq_done(step, cancel.is_set(), error))
+
+    def _kvq_status(self, step, at, cache_k, cache_v):
+        if not self._alive() or not self.running or self.cancel.is_set():
+            return
+        finished = [point["seconds"] for point in step["points"] if point.get("seconds")]
+        remaining = ""
+        if finished:
+            minutes = sum(finished) / len(finished) * (self.measure_total - at + 1) / 60
+            remaining = tr("   ·   noch etwa {value} Min. in diesem Schritt", value=max(1, round(minutes)))
+        what = tr("Referenz") if at == 1 else tr("Vergleich")
+        self.status_var.set(tr("KV-Qualität, Durchgang {at} von {total}: K {k} / V {v} ({what}){remaining}",
+                               at=at, total=self.measure_total, k=cache_k, v=cache_v, what=what, remaining=remaining))
+
+    def _kvq_point(self, step, point, at):
+        if not self._alive():
+            return
+        step["points"].append(point)
+        self.bar.configure(value=at)
+        if point.get("error"):
+            self.app._log_app(tr("Optimieren, KV-Qualität K {k} / V {v}: {error}", k=point["k"], v=point["v"], error=point["error"]))
+        self._persist(step)
+        if self.shown is step:
+            self._fill_kvq(step)
+
+    def _kvq_done(self, step, cancelled, error):
+        if self.closed:
+            self.app.on_optimizer_closed()
+            return
+        self.running = False
+        if cancelled:
+            self.status_var.set(tr("Abgebrochen. Die fertigen Messpunkte und Diagramme bleiben gespeichert."))
+            self.abort_button.configure(text=tr("Schließen"))
+            self.aborted = True
+            self._update_nav()
+            return
+        step["done"] = True
+        if error:
+            step["error"] = tr("Der Durchgang mit f16 ist gescheitert: {error}", error=error)
+            self.status_var.set(tr("KV-Qualität ohne Ergebnis. Der Grund steht unter der Tabelle. Du kannst trotzdem weitergehen."))
+            self.app._log_app(tr("Optimieren: {error}", error=step["error"]))
+        else:
+            best = llama_kvq.recommend(step["points"], self._kvq_noise(step))
+            self.status_var.set(tr("KV-Qualität gemessen. Sieh dir die Bewertung an und gehe dann weiter."))
+            self.app._log_app(tr("Optimieren: KV-Qualität fertig. Sparsamster Typ ohne Qualitätsverlust: {best}.",
+                                 best=f"K {best['k']} / V {best['v']}" if best else tr("keiner")))
+        self._persist(step)
+        if self.shown is step:
+            self._fill_kvq(step)
+        self._update_nav()
+
+    def _kvq_step(self):
+        return next((step for step in self.steps if step["key"] == "kvq" and step["points"]), None)
+
+    @staticmethod
+    def _kvq_noise(step):
+        noise = next((point for point in step["points"] if (point["k"], point["v"]) == llama_kvq.NOISE), None)
+        return noise.get("kld") if noise else None
+
+    @staticmethod
+    def _kvq_name(point):
+        pair = (point["k"], point["v"])
+        suffix = tr(" (Referenz)") if pair == llama_kvq.REFERENCE else tr(" (Rauschen)") if pair == llama_kvq.NOISE else ""
+        return f"{point['k']} / {point['v']}{suffix}"
+
+    def _kvq_verdict(self, key, value):
+        """Kurze Bewertung aus dem Schritt KV-Qualität für eine Zeile der Tempo-Schritte K und V. Leer ohne passende Messung."""
+        if key not in ("ctk", "ctv") or value is None:
+            return ""
+        step = self._kvq_step()
+        if step is None:
+            return ""
+        if key == "ctk":
+            pair = (str(value), self.current.get("cache_v", "").strip() or "f16")
+        else:
+            pair = (self.current.get("cache_k", "").strip() or "f16", str(value))
+        if pair == llama_kvq.REFERENCE:
+            return tr("Referenz")
+        point = next((p for p in step["points"] if (p["k"], p["v"]) == pair), None)
+        found = llama_kvq.level(point.get("kld"), self._kvq_noise(step)) if point else None
+        return KVQ_LEVELS[found][0] if found else ""
+
+    def _fill_kvq(self, step):
+        table = self.kvq_table
+        table.delete(*table.get_children())
+        noise = self._kvq_noise(step)
+        best = llama_kvq.recommend(step["points"], noise)
+        reference = next((point for point in step["points"] if (point["k"], point["v"]) == llama_kvq.REFERENCE), None)
+        full = reference.get("kv_mib") if reference else None
+        for index, point in enumerate(step["points"]):
+            pair = (point["k"], point["v"])
+            found = None if pair == llama_kvq.REFERENCE else llama_kvq.level(point.get("kld"), noise)
+            if point.get("error"):
+                verdict = tr("Fehler")
+            elif pair == llama_kvq.REFERENCE:
+                verdict = tr("Referenz")
+            elif pair == llama_kvq.NOISE:
+                verdict = tr("Maßstab")
+            else:
+                verdict = KVQ_LEVELS[found][0] if found else ""
+            kv = point.get("kv_mib")
+            saved = full - kv if full is not None and kv is not None and pair != llama_kvq.REFERENCE else None
+            tags = tuple(name for name in (found if pair not in (llama_kvq.REFERENCE, llama_kvq.NOISE) else None, "best" if point is best else None) if name)
+            kld = point.get("kld")
+            table.insert("", "end", iid=str(index), tags=tags, values=(
+                ("★ " if point is best else "") + self._kvq_name(point),
+                llama_plot.format_number(kv, 0) if kv is not None else "",
+                llama_plot.format_number(saved, 0) if saved else "",
+                "0" if pair == llama_kvq.REFERENCE else (f"{kld:.4f}" if kld is not None else ""),
+                f"{point['kld_99']:.3f}" if point.get("kld_99") is not None else "",
+                "100 %" if pair == llama_kvq.REFERENCE else (f"{point['same_top']:.1f} %" if point.get("same_top") is not None else ""),
+                verdict, point.get("seconds", "")))
+        self.kvq_result_var.set(self._kvq_summary(step, best, noise, full))
+
+    def _kvq_summary(self, step, best, noise, full):
+        if step.get("error"):
+            return step["error"]
+        if self.running and not step["done"]:
+            return tr("Die Messung läuft. Jede Zeile erscheint, sobald ihr Durchgang fertig ist.")
+        if not step["points"]:
+            return ""
+        if noise is None:
+            return tr("Der Durchgang mit bf16 fehlt. Ohne diesen Maßstab ist die Bewertung unsicher.")
+        context = llama_plot.format_number(int(self.current.get("ctx_size") or 0), 0)
+        # Noch sparsamer mit geringer Abweichung: als zweite Möglichkeit, wenn der VRAM knapp ist.
+        small = llama_kvq.recommend(step["points"], noise, ("noise", "small"))
+        if best is not None and small is not None and small["kv_mib"] >= best["kv_mib"]:
+            small = None
+        lines = []
+        if best is None:
+            lines.append(tr("Jeder kleinere Typ weicht stärker ab als das Rauschen. Bleib bei f16, solange der VRAM reicht."))
+        else:
+            saved = full - best["kv_mib"] if full is not None and best.get("kv_mib") is not None else None
+            text = tr("★ Empfehlung: K {k} / V {v}. Verändert die Antworten nicht stärker als Rundungsrauschen", k=best["k"], v=best["v"])
+            text += tr(" und spart bei {context} Tokens Kontext etwa {saved} MiB VRAM.", context=context,
+                       saved=llama_plot.format_number(saved, 0)) if saved else "."
+            lines.append(text)
+        if small is not None:
+            saved = full - small["kv_mib"] if full is not None else None
+            lines.append(tr("Noch sparsamer ist K {k} / V {v} mit etwa {saved} MiB Ersparnis. Die Abweichung ist etwas größer als das Rauschen, aber gering. "
+                            "Das lohnt sich, wenn du den VRAM für mehr Kontext oder Experten brauchst.",
+                            k=small["k"], v=small["v"], saved=llama_plot.format_number(saved or 0, 0)))
+        lines.append(tr("Die Schritte für K und V messen gleich das Tempo. Erwarte dort keinen großen Unterschied: Schneller wird es erst, "
+                        "wenn du den gesparten VRAM nutzt."))
+        return "\n".join(lines)
+
+    def _save_kvq_text(self, step):
+        """Die Tabelle als Textdatei neben den Diagrammen, damit man später nachsehen kann."""
+        noise = self._kvq_noise(step)
+        lines = [tr("KV-Qualität für {model}, {time}", model=self.model.stem, time=self.stamp),
+                 tr("KL-Divergenz gegenüber K f16 / V f16, {chunks} Abschnitte zu je {context} Tokens. bf16 ist der Maßstab für Rechenrauschen.",
+                    chunks=llama_kvq.CHUNKS, context=llama_kvq.CONTEXT), ""]
+        for point in step["points"]:
+            pair = (point["k"], point["v"])
+            found = None if pair in (llama_kvq.REFERENCE, llama_kvq.NOISE) else llama_kvq.level(point.get("kld"), noise)
+            parts = [f"{self._kvq_name(point):<28}", f"KV {point.get('kv_mib') or 0:>7.0f} MiB"]
+            if point.get("kld") is not None and pair != llama_kvq.REFERENCE:
+                parts.append(f"KLD {point['kld']:.4f}")
+            if point.get("kld_99") is not None:
+                parts.append(f"99 % {point['kld_99']:.3f}")
+            if point.get("same_top") is not None:
+                parts.append(tr("Top-Token {value} %", value=f"{point['same_top']:.1f}"))
+            if found:
+                parts.append(KVQ_LEVELS[found][0])
+            if point.get("error"):
+                parts.append(point["error"])
+            lines.append("   ".join(parts))
+        if step.get("error"):
+            lines += ["", step["error"]]
+        try:
+            (self.folder / "kv_qualitaet.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as err:
+            self.app._log_app(tr("Ergebnis nicht gespeichert: {err}", err=err))
 
     # ---------- Ergebnis ----------
 
@@ -1483,6 +1833,11 @@ class OptimizeWindow(tk.Toplevel):
             parts.append(tr("Eine frühere Auswahl hat sich geändert, das Diagramm zeigt noch die vorherige. Drücke „Ergebnis neu messen“."))
         if any(step["quality"] and step["points"] for step in self.steps):
             parts.append(tr("Du hast Parameter gemessen, die die Qualität beeinflussen können. Das Tempo sagt darüber nichts aus."))
+        changed = any((self.current.get(name, "").strip() or "f16") != (self.start_values.get(name, "").strip() or "f16") for name in ("cache_k", "cache_v"))
+        if changed and self.info.get("experts"):
+            # Die Experten wurden vor den KV-Schritten verteilt, also noch mit dem größeren Cache.
+            parts.append(tr("Der KV-Cache-Typ hat sich geändert, die Verteilung der Experten stammt aber noch aus der Messung davor. Speichere das Profil "
+                            "und starte damit „Modell optimieren“ noch einmal. Dann nutzt die Verteilung den gesparten VRAM, und das Modell wird oft schneller."))
         self.final_note.set("   ".join(parts))
 
     def _update_command(self):
@@ -1514,9 +1869,9 @@ class OptimizeWindow(tk.Toplevel):
         if self.running:
             self.cancel.set()
             self.status_var.set(tr("Wird abgebrochen…"))
-            process = self.app.sweep_proc
-            if process and process.poll() is None:
-                process.terminate()
+            for process in (self.app.sweep_proc, self.kvq_proc):
+                if process and process.poll() is None:
+                    process.terminate()
             return
         self.close()
 
@@ -1531,9 +1886,9 @@ class OptimizeWindow(tk.Toplevel):
         waiting = self.running
         if waiting:
             self.cancel.set()
-            process = self.app.sweep_proc
-            if process and process.poll() is None:
-                process.terminate()
+            for process in (self.app.sweep_proc, self.kvq_proc):
+                if process and process.poll() is None:
+                    process.terminate()
         self.closed = True
         self._save_report()
         self.destroy()
