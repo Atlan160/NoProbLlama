@@ -214,6 +214,11 @@ def projector_path(values):
     return "" if values.get("mmproj_off", "").strip() else values.get("mmproj", "").strip()
 
 
+def projector_in_vram(values):
+    """Der Projektor liegt nur mit Häkchen „in den VRAM“ auf der Grafikkarte. Ohne liegt er im RAM: Bilder liest er dann langsamer, der VRAM bleibt frei."""
+    return bool(projector_path(values) and values.get("mmproj_vram", "").strip())
+
+
 def build_args(exe, model, values):
     """Baut die Kommandozeile. Leere Felder werden weggelassen."""
     args = [str(exe)]
@@ -236,6 +241,8 @@ def build_args(exe, model, values):
             args.append(opt.flag if val == "an" else opt.off_flag)
         else:
             args += [opt.flag, val]
+    if values["mmproj"] and not projector_in_vram(values):
+        args.append("--no-mmproj-offload")
     extra = values.get("extra", "").strip()
     if extra:
         args += split_extra(extra)
@@ -725,7 +732,7 @@ def estimate_vram(info, values, free_mib, spec_type=""):
     elif ngl.isdigit() and info["blocks"] and int(ngl) < info["blocks"]:
         weights = total * int(ngl) / info["blocks"]
     extra = MTP_OVERHEAD_MIB if "draft-mtp" in spec_type else 0
-    for file in (projector_path(values), values.get("draft_model", "").strip()):
+    for file in (projector_path(values) if projector_in_vram(values) else "", values.get("draft_model", "").strip()):
         try:
             extra += Path(file).stat().st_size / 1024 ** 2 if file else 0
         except OSError:
@@ -1714,6 +1721,12 @@ class App(tk.Tk):
                 off = self.vars["mmproj_off"] = tk.StringVar()
                 off.trace_add("write", lambda *_: (entry.state(["disabled"] if off.get() else ["!disabled"]), self._schedule_preview()))
                 ttk.Checkbutton(frame, text=tr("nicht laden"), variable=off, onvalue="1", offvalue="").pack(side="left", padx=(6, 0))
+                # Ohne Häkchen bleibt er im RAM: Bilder gehen weiter, nur das Einlesen eines Bildes dauert länger.
+                vram = self.vars["mmproj_vram"] = tk.StringVar()
+                vram.trace_add("write", lambda *_: self._schedule_preview())
+                vram_box = ttk.Checkbutton(frame, text=tr("in den VRAM"), variable=vram, onvalue="1", offvalue="")
+                vram_box.pack(side="left", padx=(6, 0))
+                off.trace_add("write", lambda *_: vram_box.state(["disabled"] if off.get() else ["!disabled"]))
             return frame
         return ttk.Entry(parent, textvariable=var, width=20)
 
@@ -1927,12 +1940,13 @@ class App(tk.Tk):
         return "\n".join(lines) + note + tr(" Die Rechnung berücksichtigt das Modell, die KV-Typen und die MoE-Felder.")
 
     def _suggest_projector(self, info):
-        """Nennt einen Multimodal-Projektor aus dem Modell-Ordner, wenn er zu diesem Modell passt. Eingetragen wird er nicht, er kostet VRAM."""
+        """Nennt einen Multimodal-Projektor aus dem Modell-Ordner, wenn er zu diesem Modell passt. Eingetragen wird er nicht, er kostet Speicher."""
         if self.vars["mmproj"].get().strip():  # Eingetragen, ob an oder abgeschaltet: dann ist die Wahl schon getroffen.
             return
         fitting = [path for path in getattr(self, "mmproj_paths", []) if projector_fits(info, read_projector_info(path))]
         if fitting:
-            self._log_app(tr("Bilder: Der Multimodal-Projektor {name} passt zu diesem Modell. Eintragen unter „Chat & Server“, er braucht zusätzlich etwa {mib} MiB VRAM.",
+            self._log_app(tr("Bilder: Der Multimodal-Projektor {name} passt zu diesem Modell. Eintragen unter „Chat & Server“. Er liegt dann im RAM und braucht dort etwa {mib} MiB, "
+                             "mit dem Häkchen „in den VRAM“ liest er Bilder schneller, belegt dafür aber VRAM.",
                              name=fitting[0].name, mib=format_mib(fitting[0].stat().st_size / 1024 ** 2)))
 
     def _warnings(self):

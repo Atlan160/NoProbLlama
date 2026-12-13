@@ -638,9 +638,10 @@ _CHAT = [
         memory_note="Gibt VRAM und RAM im Leerlauf frei."),
     Opt("mmproj", "-mm", "Multimodal-Projektor",
         "Nur für Bildeingabe. Reine Textarbeit wird dadurch nicht schneller oder besser.",
-        "mmproj-Datei, die zum Modell passen muss. Mit „nicht laden“ bleibt sie eingetragen, belegt aber keinen VRAM.",
+        "mmproj-Datei, die zum Modell passen muss. Sie liegt im RAM, mit „in den VRAM“ auf der Grafikkarte. "
+        "Mit „nicht laden“ bleibt sie eingetragen, wird aber nicht geladen.",
         kind="file", memory=2,
-        memory_note="Belegt zusätzlich VRAM, grob seine Dateigröße."),
+        memory_note="Belegt etwa seine Dateigröße, normal im RAM. Mit „in den VRAM“ liest er Bilder schneller, nimmt den Platz dann aber im VRAM weg."),
     Opt("warmup", "--warmup", "Warmup beim Start",
         "aus: etwas schnellerer Start, dafür dauert die erste Anfrage länger.",
         "Führt beim Start einen leeren Durchlauf aus.",
