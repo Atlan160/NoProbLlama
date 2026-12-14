@@ -28,6 +28,7 @@ import llama_lang
 import llama_history
 import llama_kvq
 import llama_loop
+import llama_moecache
 import llama_plot
 import llama_strata
 import llama_update
@@ -1090,6 +1091,13 @@ def run_speedtest(url, model_id, api_key, on_token, cancel, time_limit=None):
     }
     reply = stream_chat(url, api_key, body, cancel, on_token=on_token, time_limit=time_limit)
     return speedtest_result(*reply) if reply else None
+
+
+def run_trace_prompt(url, api_key, prompt, cancel, seconds):
+    """Lässt das Modell eine Aufgabe so lange beantworten. Nur für die Aufzeichnung der Experten, das Tempo zählt hier nicht."""
+    body = {"model": "sweep", "messages": [{"role": "user", "content": prompt}], "max_tokens": SPEEDTEST_MAX_TOKENS, "temperature": 0.7,
+            "seed": 42, "stream": True, "cache_prompt": False, "timings_per_token": True}
+    return stream_chat(url, api_key, body, cancel, time_limit=seconds)
 
 
 def build_prompt_text(target, tokenize):
@@ -3063,8 +3071,10 @@ class App(tk.Tk):
             self.events.put(lambda p=point, done=index + 1: self._on_sweep_point(p, done))
         self.events.put(lambda: self._on_sweep_end(cancel.is_set()))
 
-    def _measure_context(self, exe, model, values, requested, cancel, announce, repeat=False):
-        """Startet einen eigenen Server mit dieser Kontextgröße, misst beide Werte und beendet ihn wieder. repeat misst zusätzlich wiederholten Text."""
+    def _measure_context(self, exe, model, values, requested, cancel, announce, repeat=False, trace=None):
+        """Startet einen eigenen Server mit dieser Kontextgröße, misst beide Werte und beendet ihn wieder. repeat misst zusätzlich wiederholten Text.
+        trace: Datei, in die llama.cpp schreibt, welche Experten jedes Token wählt. Statt Wiederholung und Prompt folgen dann vier
+        verschiedene Aufgaben, damit der Experten-Cache arbeiten muss wie im Alltag (siehe llama_moecache)."""
         port = free_port()
         url = f"http://127.0.0.1:{port}"
         api_key = values["api_key"].strip()
@@ -3098,8 +3108,9 @@ class App(tk.Tk):
 
         tail = deque(maxlen=12)
         try:
+            env = {**os.environ, "LLAMA_MOE_CACHE_TRACE": str(trace)} if trace else None
             proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    encoding="utf-8", errors="replace", bufsize=1, cwd=exe.parent, creationflags=subprocess.CREATE_NO_WINDOW)
+                                    encoding="utf-8", errors="replace", bufsize=1, cwd=exe.parent, creationflags=subprocess.CREATE_NO_WINDOW, env=env)
         except OSError as err:
             point["error"] = str(err)
             return point
@@ -3146,6 +3157,21 @@ class App(tk.Tk):
             point.update(tps=round(answer["tps"], 1), tokens=answer["tokens"])
             if answer["draft_n"]:
                 point["draft"] = round(100 * answer["draft_accepted"] / answer["draft_n"])
+            if trace:
+                point["trace_tps"] = []  # Tempo je Aufgabe. Die späteren laufen mit warmem Cache.
+                for number, prompt in enumerate(llama_moecache.TRACE_PROMPTS, 1):
+                    announce(tr("Aufgabe {number} von {total} für den Experten-Cache", number=number, total=len(llama_moecache.TRACE_PROMPTS)))
+                    reply = run_trace_prompt(url, api_key, prompt, cancel, llama_moecache.TRACE_SECONDS)
+                    if reply is None:
+                        return point
+                    try:
+                        point["trace_tps"].append(round(speedtest_result(*reply)["tps"], 1))
+                    except ValueError:
+                        pass
+                lap("trace")
+                point["vram"] = vram_used_mib()
+                point["state"] = tr("VRAM übergelaufen") if point.get("overflow") else "OK"
+                return point
             if repeat:
                 announce(tr("Wiederholter Text wird {sweep_answer_seconds} s lang gemessen", sweep_answer_seconds=SWEEP_ANSWER_SECONDS))
                 copied = run_repeat_test(url, "sweep", api_key, min(REPEAT_TEST_TOKENS, (point["ctx"] - PROMPT_TEST_RESERVE) // 2), cancel, SWEEP_ANSWER_SECONDS)

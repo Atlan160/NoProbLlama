@@ -12,6 +12,7 @@ from tkinter import messagebox, ttk
 
 import llama_kvq
 import llama_loop
+import llama_moecache
 import llama_plot
 from llama_lang import tr
 
@@ -59,7 +60,8 @@ TEXTS = {
     "range": (tr("Kontextgröße"), "-c", tr("Wähle den Bereich, in dem gemessen werden soll, und wie viele Messpunkte das Programm darin verteilt.")),
     "ncmoe": (tr("MoE-Experten"), "-ncmoe", tr("Rechnet aus einer ersten Messung aus, wie viele Experten höchstens in den VRAM passen, und misst dort. "
                                                "Passt das Modell nicht ganz in den VRAM, wird auch getestet, alle Experten in den RAM zu legen, mit und ohne "
-                                               "Experten-Cache. Bei Loop-Modellen wird zusätzlich getestet, ob die CPU die Experten im RAM selbst rechnet. "
+                                               "Experten-Cache. Ist der Cache deutlich schneller, folgen etwa fünf bis acht Minuten Messung: wie oft er "
+                                               "trifft und wie viel ein größerer Cache bringt. Bei Loop-Modellen wird zusätzlich getestet, ob die CPU die Experten im RAM selbst rechnet. "
                                                "Der beste Wert wird automatisch gewählt.")),
     "threads": (tr("CPU-Threads"), "-t", tr("Misst, mit wie vielen CPU-Threads der Teil des Modells im RAM am schnellsten rechnet. Automatisch bleibt, solange nichts merklich schneller ist.")),
     "ub": (tr("Micro-Batch"), "-ub", tr("Misst, wie schnell das Modell Prompts mit verschiedenen Micro-Batches einliest. Passt ein MoE-Modell nicht ganz in "
@@ -586,7 +588,7 @@ class OptimizeWindow(tk.Toplevel):
             step = self._new_step(key)
             data = saved.get(key)
             if data:
-                step.update({name: data[name] for name in ("points", "selected", "done", "skipped", "image", "with_q4", "error") if name in data})
+                step.update({name: data[name] for name in ("points", "selected", "done", "skipped", "image", "with_q4", "error", "cache_check") if name in data})
             elif key == "gate" and later:  # Der Qualitätsschritt hat selbst keine Messwerte und steht in älteren Läufen nicht in der Datei.
                 step["done"] = True
                 step["skipped"] = not any(name in saved for name in QUALITY_STEPS)
@@ -800,6 +802,11 @@ class OptimizeWindow(tk.Toplevel):
         self.ub_custom_note = tk.StringVar(value=self.ub_custom_hint)
         ttk.Label(row, textvariable=self.ub_custom_note, style="Hint.TLabel", wraplength=260, justify="left").pack(side="left", padx=(8, 0))
         row.grid_remove()
+        # Trefferquote des Experten-Caches, nur im MoE-Schritt.
+        self.cache_note_var = tk.StringVar()
+        self.cache_note = ttk.Label(table, textvariable=self.cache_note_var, wraplength=440, justify="left")
+        self.cache_note.grid(row=6, column=0, sticky="w", pady=(10, 0))
+        self.cache_note.grid_remove()
         self._ensure_canvas()
 
     def _build_gate_page(self):
@@ -1073,6 +1080,12 @@ class OptimizeWindow(tk.Toplevel):
         else:
             self.table.selection_remove(*self.table.selection())
         self.pick_var.set(self._pick_text(step, best))
+        note = self._cache_text(step) if step["key"] == "ncmoe" else ""
+        self.cache_note_var.set(note)
+        if note:
+            self.cache_note.grid()
+        else:
+            self.cache_note.grid_remove()
 
     def _pick_text(self, step, best):
         if not step["points"]:
@@ -1403,6 +1416,9 @@ class OptimizeWindow(tk.Toplevel):
             if more:  # Nach dem ersten Punkt steht die Grenze fest, danach folgen -cmoe und der Cache.
                 self._measure(step, more)
                 return
+            if "cache_check" not in step and self._cache_point(step):
+                self._cache_start(step)
+                return
         best = best_point(key, step["points"])
         step["done"] = True
         if key in CHOICE_STEPS:
@@ -1546,6 +1562,7 @@ class OptimizeWindow(tk.Toplevel):
             except OSError as err:
                 self.app._log_app(tr("Altes Diagramm nicht gelöscht: {err}", err=err))
             other.update(points=[], selected=None, done=False, skipped=False)
+            other.pop("cache_check", None)
         self.final_changed = False
         self.final_backup = None
         self.aborted = False
@@ -1586,6 +1603,190 @@ class OptimizeWindow(tk.Toplevel):
         else:
             self.current[self._start_value(key)] = point["value"]
         self.app._log_app(tr("Optimieren: {flag} {value} gewählt.", flag=step['flag'], value=point['value']))
+
+    # ---------- Trefferquote des Experten-Caches ----------
+
+    @staticmethod
+    def _cache_pair(step):
+        """(-cmoe ohne Cache, schnellster -cmoe mit Cache) aus dem MoE-Schritt, jeweils None, wenn nicht sauber gemessen."""
+        usable = [point for point in step["points"] if point.get("tps") and point.get("state") == "OK" and not point.get("overflow")]
+        plain = next((point for point in usable if str(point["value"]) == CPU_MOE), None)
+        cached = [point for point in usable if str(point["value"]).startswith(CPU_MOE) and moe_cache_of(point["value"])]
+        return plain, max(cached, key=lambda point: point["tps"], default=None)
+
+    def _cache_point(self, step):
+        """Der Cache-Punkt, dessen Trefferquote sich zu messen lohnt: mindestens GAIN_MIN schneller als ohne Cache."""
+        plain, cached = self._cache_pair(step)
+        if plain and cached and cached["tps"] >= plain["tps"] * llama_moecache.GAIN_MIN:
+            return cached
+        return None
+
+    def _cache_start(self, step):
+        point = self._cache_point(step)
+        settings, context, _ = self._settings(step, point["value"])
+        self.running = True
+        self.cancel = threading.Event()
+        self.abort_button.configure(text=tr("Abbrechen"))
+        self.status_var.set(tr("Experten-Cache: Trefferquote und größere Caches werden gemessen, etwa fünf bis acht Minuten."))
+        self._show(step)
+        threading.Thread(target=self._cache_worker, args=(step, point["value"], settings, context, self.cancel), daemon=True).start()
+
+    def _cache_worker(self, step, value, settings, context, cancel):
+        """Erst die Grundmessung mit der gewählten Cache-Größe und Aufzeichnung, daraus die Trefferquote für alle Größen. Danach bis zu
+        zwei echte Messungen mit größerem Cache. Alle bei kleinem Kontext, damit größere Caches Platz haben. Am Ergebnis ändert das nichts,
+        die Aufgaben sind kurz. Die Kontextwahl des Nutzers bleibt, sie gilt nur hier nicht."""
+        mib = moe_cache_of(value)
+        small = min(context, llama_moecache.SMALL_CONTEXT)
+        result = {"value": str(value), "measured_mib": mib, "context": small, "runs": []}
+
+        def say(text):
+            self.app.events.put(lambda: self._alive() and self.running and self.status_var.set(text))
+
+        def run(size, trace, label):
+            fields = {**settings, "moe_cache": str(size)}
+            return self.app._measure_context(self.exe, self.model, fields, small, cancel,
+                                             lambda phase: say(tr("Experten-Cache {label}, {mib} MiB: {phase}", label=label, mib=size, phase=phase)), trace=trace)
+
+        traces = []
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            trace = self.folder / f"experten_cache_{mib}.trace"
+            traces.append(trace)
+            point = run(mib, trace, tr("Grundmessung"))
+            if cancel.is_set():
+                raise InterruptedError
+            if point.get("error") or not trace.is_file():
+                result["error"] = point.get("error") or tr("llama.cpp hat keine Aufzeichnung geschrieben.")
+                raise InterruptedError
+            analysis = llama_moecache.analyze(trace, mib, lambda done, total: say(tr("Experten-Cache: Trefferquote wird gerechnet, Größe {done} von {total}",
+                                                                                      done=done + 1, total=total)), cancel)
+            if not analysis:
+                raise InterruptedError
+            result.update(analysis)
+            result["runs"].append({"mib": mib, "tps": llama_moecache.warm_tps(point), "hit": analysis["measured_hit"]})
+            if not (point.get("vram_need") and point.get("vram_free")):
+                result["note"] = tr("Ohne genaue VRAM-Werte aus dem Log wurden keine größeren Caches gemessen.")
+                raise InterruptedError
+            room = point["vram_free"] - VRAM_MARGIN_MIB - point["vram_need"] - MOE_CACHE_EXACT_MARGIN_MIB
+            largest = min((mib + room) // MOE_CACHE_STEP * MOE_CACHE_STEP, -(-analysis["full_mib"] // MOE_CACHE_STEP) * MOE_CACHE_STEP)
+            sizes = llama_moecache.bigger_sizes(mib, largest, analysis["needed"].get("90"), MOE_CACHE_STEP)
+            for number, size in enumerate(sizes, 1):
+                trace = self.folder / f"experten_cache_{size}.trace"
+                traces.append(trace)
+                point = run(size, trace, tr("{number} von {total}", number=number, total=len(sizes)))
+                if cancel.is_set():
+                    raise InterruptedError
+                entry = {"mib": size, "tps": llama_moecache.warm_tps(point)}
+                if point.get("overflow"):
+                    entry["overflow"] = True
+                if point.get("error"):
+                    entry["error"] = point["error"]
+                elif trace.is_file():
+                    say(tr("Experten-Cache: Trefferquote wird gerechnet"))
+                    hit = llama_moecache.hit_rate(llama_moecache.read_trace(trace), size)
+                    entry["hit"] = round(hit, 1) if hit is not None else None
+                result["runs"].append(entry)
+        except InterruptedError:
+            pass
+        except (OSError, ValueError) as err:
+            result["error"] = str(err)[:300]
+        finally:
+            for trace in traces:  # Einige MB je Lauf, die Auswertung steht danach in experten_cache.txt.
+                try:
+                    trace.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.app.events.put(lambda: self._cache_done(step, result, cancel.is_set()))
+
+    def _cache_done(self, step, result, cancelled):
+        if cancelled or self.closed:
+            self._on_measured(step, True)
+            return
+        step["cache_check"] = result
+        if result.get("error"):
+            self.app._log_app(tr("Optimieren: Trefferquote des Experten-Caches nicht gemessen. {error}", error=result["error"]))
+        else:
+            self._save_cache_text(result)
+            self.app._log_app(tr("Optimieren: Experten-Cache mit {mib} MiB trifft {hit} %.", mib=result["measured_mib"], hit=result["measured_hit"]))
+        self._on_measured(step, False)  # Jetzt ohne weitere Messung: Der beste Punkt wird gewählt, und es geht weiter.
+
+    @staticmethod
+    def _cache_gain(check):
+        """(Lauf mit dem größten Zugewinn, Zugewinn als Anteil) gegenüber der Grundmessung, oder (None, None)."""
+        runs = [run for run in check.get("runs", []) if run.get("tps") and not run.get("overflow") and not run.get("error")]
+        if len(runs) < 2 or runs[0]["mib"] != check["measured_mib"]:
+            return None, None
+        best = max(runs[1:], key=lambda run: run["tps"])
+        return best, best["tps"] / runs[0]["tps"] - 1
+
+    def _cache_text(self, step):
+        """Was Trefferquote und Messungen für den Cache bedeuten. Leer, solange es nichts zu sagen gibt."""
+        check = step.get("cache_check")
+        if check is None:
+            plain, cached = self._cache_pair(step)
+            if step["done"] and plain and cached:
+                return tr("Der Experten-Cache war nicht deutlich schneller als ohne, seine Trefferquote wurde deshalb nicht gemessen.")
+            return ""
+        if check.get("error"):
+            return tr("Trefferquote des Experten-Caches nicht gemessen: {error}", error=check["error"])
+        number = lambda value: llama_plot.format_number(value, 0)
+        hit, mib, full = check["measured_hit"], check["measured_mib"], check["full_mib"]
+        need90, need95 = check["needed"].get("90"), check["needed"].get("95")
+        lines = [tr("Experten-Cache: Mit {mib} MiB findet die Grafikkarte {hit} % der gebrauchten Experten schon im Cache.", mib=number(mib), hit=f"{hit:.0f}")]
+        if hit < 90 and need90:
+            lines.append(tr("Für 90 % bräuchte er etwa {need} MiB, für 95 % etwa {need95} MiB. Alle Experten zusammen sind {full} MiB groß.",
+                            need=number(need90), need95=number(need95 or full), full=number(full)))
+        runs = [run for run in check.get("runs", []) if run.get("tps")]
+        if runs:
+            measured = " · ".join(tr("{mib} MiB: {tps} Tok/s", mib=number(run["mib"]), tps=llama_plot.format_number(run["tps"], 1))
+                                  + (tr(" ({hit} % Treffer)", hit=f"{run['hit']:.0f}") if run.get("hit") is not None else "") for run in runs)
+            lines.append(tr("Gemessen bei {context} Kontext, damit größere Caches Platz haben, mit warmem Cache: {measured}",
+                            context=llama_plot.compact_tokens(check["context"]), measured=measured))
+        best, gain = self._cache_gain(check)
+        if best is not None and gain < llama_moecache.MIN_GAIN:
+            lines.append(tr("Ein größerer Cache bringt hier kaum Tempo, auch wenn er öfter trifft. Freien VRAM steckst du besser in Kontext oder Micro-Batch."))
+        elif best is not None:
+            lines.append(tr("Ein größerer Cache lohnt sich: Mit {mib} MiB war es {gain} % schneller. Den VRAM dafür bekommst du mit weniger "
+                            "Kontext, q8_0 im KV-Cache oder einer kleineren Quantisierung.", mib=number(best["mib"]), gain=f"{100 * gain:.0f}"))
+        elif hit >= llama_moecache.GOOD_HIT:
+            lines.append(tr("Das reicht. Ein größerer Cache bringt kaum noch Tempo, freien VRAM steckst du besser in Kontext oder Micro-Batch."))
+        elif hit <= llama_moecache.POOR_HIT:
+            lines.append(tr("Bei so wenigen Treffern lädt der Cache fast ständig nach. Mehr bringt eine kleinere Quantisierung, dann passen mehr "
+                            "Experten hinein. Oder du machst VRAM frei, etwa mit q8_0 im KV-Cache oder weniger Kontext."))
+        else:
+            lines.append(tr("Ein größerer Cache dürfte hier noch Tempo bringen, nachmessen ließ er sich mangels Platz nicht. VRAM dafür wird frei "
+                            "mit weniger Kontext, q8_0 im KV-Cache oder einer kleineren Quantisierung."))
+        if check.get("note"):
+            lines.append(check["note"])
+        lines.append(tr("Gemessen mit vier gemischten Aufgaben aus Code, Deutsch und Englisch, bei deiner eigenen Arbeit kann die Quote etwas "
+                        "anders liegen. Alle Größen stehen in experten_cache.txt."))
+        return "\n".join(lines)
+
+    def _save_cache_text(self, check):
+        number = lambda value: llama_plot.format_number(value, 0)
+        lines = [tr("Experten-Cache (--moe-cache-mib) für {model}", model=self.model.stem), "",
+                 tr("Trefferquote: wie oft die Grafikkarte einen gebrauchten Experten schon im Cache findet. Gerechnet aus der Aufzeichnung der "
+                    "Grundmessung mit {mib} MiB, {tokens} erzeugte Tokens. Das erste knappe Drittel zählt nicht, da füllt sich der Cache erst.",
+                    mib=number(check["measured_mib"]), tokens=number(check["tokens"])), "",
+                 f"{tr('Cache MiB'):>10}  {tr('Treffer'):>8}"]
+        for point in check["points"]:
+            mark = "  " + tr("Grundmessung") if point["mib"] == check["measured_mib"] else "  " + tr("alle Experten") if point["mib"] == check["full_mib"] else ""
+            lines.append(f"{point['mib']:>10}  {point['hit']:>7.1f} %{mark}")
+        lines += ["", tr("Für 90 %: etwa {need90} MiB. Für 95 %: etwa {need95} MiB.",
+                         need90=number(check["needed"]["90"]) if check["needed"].get("90") else "-",
+                         need95=number(check["needed"]["95"]) if check["needed"].get("95") else "-")]
+        if check.get("runs"):
+            lines += ["", tr("Echte Messungen bei {context} Kontext, Tempo mit warmem Cache:", context=llama_plot.compact_tokens(check["context"])),
+                      f"{tr('Cache MiB'):>10}  {tr('Tok/s'):>7}  {tr('Treffer'):>8}"]
+            for run in check["runs"]:
+                tps = f"{run['tps']:>7.1f}" if run.get("tps") else f"{'-':>7}"
+                hit = f"{run['hit']:>7.1f} %" if run.get("hit") is not None else f"{'-':>8}"
+                extra = "  " + tr("VRAM übergelaufen") if run.get("overflow") else "  " + run["error"] if run.get("error") else ""
+                lines.append(f"{run['mib']:>10}  {tps}  {hit}{extra}")
+        try:
+            (self.folder / "experten_cache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as err:
+            self.app._log_app(tr("Ergebnis nicht gespeichert: {err}", err=err))
 
     def _go_on(self, step):
         index = self.steps.index(step)
